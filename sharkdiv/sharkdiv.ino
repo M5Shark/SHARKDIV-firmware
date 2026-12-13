@@ -166,7 +166,7 @@ const char *subghz_submenu_items[subghz_NUM_SUBMENU_ITEMS] = {
     "SDR Spectrum",
     "Back to Main Menu"};
 
-constexpr int TOOLS_BASE_ITEMS = 9;
+constexpr int TOOLS_BASE_ITEMS = 10;
 constexpr int TOOLS_MAX_USER_APPS = 4;
 const int tools_NUM_SUBMENU_ITEMS = TOOLS_BASE_ITEMS + TOOLS_MAX_USER_APPS;
 const char *tools_submenu_items[tools_NUM_SUBMENU_ITEMS] = {
@@ -174,6 +174,7 @@ const char *tools_submenu_items[tools_NUM_SUBMENU_ITEMS] = {
     "Update Firmware",
     "Touch Calibrate",
     "SD File Manager",
+    "SD Test",
     "Snake",
     "Reaction Test",
     "QR Code",
@@ -318,6 +319,7 @@ const unsigned char *tools_submenu_icons[tools_NUM_SUBMENU_ITEMS] = {
     bitmap_icon_bash,
     bitmap_icon_follow,
     bitmap_icon_undo,
+    bitmap_icon_sdcard,
     bitmap_icon_sdcard,
     bitmap_icon_stat,
     bitmap_icon_dialog,
@@ -1289,16 +1291,56 @@ static void drawHomeTile(int i, bool sel) {
 }
 
 // Home footer: SD card and chip temperature as read now, plus the tap hint.
+static void drawHomeFooter();
+
+// Tap on the home footer SD label or the status bar SD alert: mount again now
+// and show the result for a moment.
+static bool homeSdTapRetry(int x, int y) {
+    const bool onFooterSd = y >= tft.height() - 28 && x < 72;
+    const bool onBarAlert = y < 20 && x < 142 && sdState() != SdState::Ok;
+    if (!onFooterSd && !onBarAlert) {
+        return false;
+    }
+    const int fy = tft.height() - 28;
+    tft.fillRect(0, fy + 1, tft.width(), 27, UI_BG);
+    tft.setTextFont(1);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(UI_TEXT, UI_BG);
+    tft.drawString("Checking SD card...", 8, fy + 15);
+    sdRetryNow();
+    char msg[64];
+    switch (sdState()) {
+        case SdState::Ok:        sdStateText(msg, sizeof(msg)); break;
+        case SdState::CantMount: snprintf(msg, sizeof(msg), "Can't mount: format FAT32"); break;
+        default:                 snprintf(msg, sizeof(msg), "No card"); break;
+    }
+    tft.fillRect(0, fy + 1, tft.width(), 27, UI_BG);
+    tft.setTextColor(sdState() == SdState::Ok ? UI_TEXT : UI_WARN, UI_BG);
+    tft.drawString(msg, 8, fy + 15);
+    tft.setTextDatum(TL_DATUM);
+    drawStatusBar(currentBatteryVoltage, true, true);
+    const uint32_t t0 = millis();
+    while (isTouchDownDismiss() && millis() - t0 < 1500) {
+        delay(10);
+    }
+    delay(1200);
+    drawHomeFooter();
+    return true;
+}
+
 static void drawHomeFooter() {
     const int y = tft.height() - 28;
     tft.fillRect(0, y, tft.width(), 28, UI_BG);
     tft.drawFastHLine(0, y, tft.width(), UI_LINE);
+    const SdState sd = sdState();
+    const char* sdLabel = sd == SdState::Ok ? "SD OK" : sd == SdState::NoCard ? "NO SD"
+                        : sd == SdState::CantMount ? "SD ERR" : "SD";
     tft.drawBitmap(8, y + 7, sdCardPresent ? bitmap_icon_sdcard : bitmap_icon_nullsdcard,
-                   16, 16, sdCardPresent ? UI_TEXT : UI_DIM_TEXT);
+                   16, 16, sd == SdState::CantMount ? UI_WARN : sdCardPresent ? UI_TEXT : UI_DIM_TEXT);
     tft.setTextFont(1);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(UI_TEXT, UI_BG);
-    tft.drawString(sdCardPresent ? "SD" : "NO SD", 28, y + 15);
+    tft.drawString(sdLabel, 28, y + 15);
     const float t = readInternalTemperature();
     // 53.33 is the sensor's "no reading" value; don't show it as a temperature.
     tft.drawString(!isfinite(t) || fabs(t - 53.33f) < 0.51f ? String("--C") : String((int)t) + "C", 76, y + 15);
@@ -4105,12 +4147,13 @@ constexpr int TOOLS_IDX_TERMINAL = 0;
 constexpr int TOOLS_IDX_UPDATE   = 1;
 constexpr int TOOLS_IDX_TOUCH    = 2;
 constexpr int TOOLS_IDX_SD_FILES = 3;
-constexpr int TOOLS_IDX_SNAKE    = 4;
-constexpr int TOOLS_IDX_REACTION = 5;
-constexpr int TOOLS_IDX_QR       = 6;
-constexpr int TOOLS_IDX_CHANALYZE = 7;
+constexpr int TOOLS_IDX_SD_TEST  = 4;
+constexpr int TOOLS_IDX_SNAKE    = 5;
+constexpr int TOOLS_IDX_REACTION = 6;
+constexpr int TOOLS_IDX_QR       = 7;
+constexpr int TOOLS_IDX_CHANALYZE = 8;
 constexpr int TOOLS_IDX_SETTINGS = -1;
-constexpr int TOOLS_IDX_BACK     = 8;
+constexpr int TOOLS_IDX_BACK     = 9;
 
 static void runToolsFeatureExitCleanup() {
     in_sub_menu = true;
@@ -4164,6 +4207,9 @@ static void launchToolsFeature(int idx) {
             break;
         case TOOLS_IDX_SD_FILES:
             runToolsFeature(idx, SdFileManager::setup, SdFileManager::loop);
+            break;
+        case TOOLS_IDX_SD_TEST:
+            runToolsFeature(idx, SdTest::setup, SdTest::loop);
             break;
         case TOOLS_IDX_SNAKE:
             runToolsFeature(idx, SnakeGame::snakeSetup, SnakeGame::snakeLoop);
@@ -5248,6 +5294,11 @@ void handleButtons() {
         if (!feature_active && (millis() - lastTouchTime >= touchFeedbackDelay)) {
             int x, y;
             if (!readTouchXY(x, y)) { return; }
+            if (homeSdTapRetry(x, y)) {
+                lastTouchTime = millis();
+                last_interaction_time = millis();
+                return;
+            }
             delay(10);
         for (int i = 0; i < NUM_MENU_ITEMS; i++) {
                 int column = i / 4;

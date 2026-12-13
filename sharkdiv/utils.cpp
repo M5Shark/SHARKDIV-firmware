@@ -4,6 +4,7 @@
 #include <cmath>
 #include <vector>
 #include "driver/gpio.h"
+#include "esp_task_wdt.h"
 #include "Touchscreen.h"
 #include "config.h"
 #include "freertos/FreeRTOS.h"
@@ -524,7 +525,10 @@ void updateSdCardStatus() {
 #ifdef SD_CD
   bool cardDetected = !digitalRead(SD_CD);
 #else
-  bool cardDetected = true;
+  // No card-detect switch on this board: use what the last mount attempt
+  // found. Only reads state; never touches the SPI bus (the status bar task
+  // calls this from another core).
+  bool cardDetected = sdState() != SdState::NoCard;
 #endif
 
   if (cardDetected != lastSdCardState) {
@@ -627,7 +631,8 @@ void drawStatusBar(float batteryVoltage, bool forceUpdate, bool bottomSeparator)
 
   const float internalTemp = readInternalTemperature();
   const int tempBand         = statusBarTempBand(internalTemp);
-  const int sdSnap           = sdCardPresent ? 1 : 0;
+  const SdState sdNow        = sdState();
+  const int sdSnap           = (sdCardPresent ? 1 : 0) | ((int)sdNow << 1);
 
   const bool battCh =
       statusBarBatteryMeaningfulChange(batteryPercentage, lastBatteryPercentage, forceUpdate);
@@ -709,8 +714,12 @@ void drawStatusBar(float batteryVoltage, bool forceUpdate, bool bottomSeparator)
       tft.drawBitmap(ax, 2, bitmap_icon_temp, 16, 16, tempBand == 2 ? TFT_RED : UI_WARN);
       ax += 18;
     }
+    // SD: red crossed card = no card; amber card = card found but it will
+    // not mount (needs FAT32). Nothing when it is mounted or not checked yet.
     if (!sdCardPresent && ax + 16 <= 142) {
       tft.drawBitmap(ax, 2, bitmap_icon_nullsdcard, 16, 16, TFT_RED);
+    } else if (sdNow == SdState::CantMount && ax + 16 <= 142) {
+      tft.drawBitmap(ax, 2, bitmap_icon_sdcard, 16, 16, UI_WARN);
     }
 
     // Hairline under the bar, green under the title — drawn on every redraw
@@ -749,7 +758,7 @@ static void statusBarTask(void* ) {
     const int wifiH = wifi / 2;
     const int bleH  = ble / 2;
     const int tBand = statusBarTempBand(readInternalTemperature());
-    const int sdSn  = sdCardPresent ? 1 : 0;
+    const int sdSn  = (sdCardPresent ? 1 : 0) | ((int)sdState() << 1);
     const bool ward = GpsWardriver::statusBarGpsIconActive();
     const uint32_t wPh = ward ? (millis() / kStatusBarWardBlinkHalfMs) : 0u;
 
@@ -902,17 +911,127 @@ static SPIClass s_sdSpi(FSPI);
 #endif
 #endif
 
+/* ─────────────────────── SD card on the shared SPI bus ───────────────────────
+ * DIV V2 wires the microSD slot, CC1101, the nRF24 modules and PN532 to one
+ * SPI bus (SCK 21 / MISO 13 / MOSI 14). Every SD mount goes through here:
+ *  - every other chip-select is held high first;
+ *  - MISO gets the internal pull-up back (SPI.begin() switches it off), so a
+ *    card that is not driving DO yet reads 0xFF instead of noise;
+ *  - after SD traffic one 0xFF byte is clocked with SD CS high: SD cards keep
+ *    driving MISO after CS rises until they see a clock, which corrupts the
+ *    next CC1101 / nRF24 transfer;
+ *  - a mount is tried at 4 MHz, then again at 1 MHz;
+ *  - "still mounted?" is answered by reading sector 0, not SD.cardType()
+ *    (that only returns the type saved at mount time, so a reseated card
+ *    looked mounted forever);
+ *  - failed automatic attempts back off for a few seconds; user-asked retries
+ *    (sdRetryNow) skip the back-off. Nothing latches "gave up until reboot".
+ */
+
 /** Tracks whether SD.begin() currently owns a live mount on the shared SPI bus. */
 static bool s_sdFsMounted = false;
 
-/** GPIO CS that last mounted SD (-1 = unknown). Tried first to avoid long SD.begin on wrong CS. */
+/** GPIO CS that last mounted SD (-1 = unknown). Tried first; every other
+ *  allowed SD chip-select is still tried after it. */
 static int8_t s_sdLastGoodCs = -1;
 
-/** After a failed mount on classic ESP32, do not keep retrying (SD.begin can WDT). */
-static bool s_sdMountGaveUp = false;
+static volatile SdState s_sdState = SdState::Unknown;
+static uint32_t s_sdMountHz = 0;
+static uint64_t s_sdCardBytes = 0;
+static bool s_sdBackoffActive = false;
+static uint32_t s_sdBackoffStartMs = 0;
+static uint32_t s_sdBackoffMs = 0;
+static bool s_sdAliveValid = false;
+static uint32_t s_sdAliveCheckedMs = 0;
+
+static constexpr uint32_t kSdMountHz[] = {4000000, 1000000};
+static constexpr uint32_t kSdRadioHz = 4000000;    // CC1101-safe rate left on the bus
+static constexpr uint32_t kSdAliveCacheMs = 1000;  // sector-0 probe at most once a second
+#if BOARD_HAS_ESP32S3
+static constexpr uint32_t kSdBackoffNoCardMs = 1500;
+static constexpr uint32_t kSdBackoffBadCardMs = 6000;
+#else
+static constexpr uint32_t kSdBackoffNoCardMs = 5000;
+static constexpr uint32_t kSdBackoffBadCardMs = 15000;
+#endif
+
+static SPIClass& sdBus() {
+#if TOUCH_SHARES_TFT_SPI
+  return s_sdSpi;
+#else
+  return SPI;
+#endif
+}
+
+static bool sdInBackoff() {
+  return s_sdBackoffActive && (millis() - s_sdBackoffStartMs) < s_sdBackoffMs;
+}
 
 void sdRetryMount() {
-  s_sdMountGaveUp = false;
+  s_sdBackoffActive = false;
+}
+
+SdState sdState() {
+  return s_sdState;
+}
+
+uint32_t sdMountedSpiHz() {
+  return s_sdFsMounted ? s_sdMountHz : 0;
+}
+
+void sdStateText(char* out, size_t n) {
+  if (!out || n == 0) {
+    return;
+  }
+  switch (s_sdState) {
+    case SdState::Ok:
+      snprintf(out, n, "SD OK %.1fGB", (double)s_sdCardBytes / 1073741824.0);
+      break;
+    case SdState::NoCard:
+      snprintf(out, n, "No card");
+      break;
+    case SdState::CantMount:
+      snprintf(out, n, "Card found but can't mount (format FAT32)");
+      break;
+    default:
+      snprintf(out, n, "SD not checked yet");
+      break;
+  }
+}
+
+void sdStateShort(char* out, size_t n) {
+  if (!out || n == 0) {
+    return;
+  }
+  switch (s_sdState) {
+    case SdState::Ok:
+      snprintf(out, n, "OK %.1fGB", (double)s_sdCardBytes / 1073741824.0);
+      break;
+    case SdState::NoCard:
+      snprintf(out, n, "No card");
+      break;
+    case SdState::CantMount:
+      snprintf(out, n, "Can't mount");
+      break;
+    default:
+      snprintf(out, n, "Not checked");
+      break;
+  }
+}
+
+/** Only tasks subscribed to the task watchdog may reset it (the Arduino loop
+ *  task is not, by default); the delay lets the idle task run either way. */
+static void sdFeedWatchdog() {
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
+  delay(1);
+}
+
+static void sdMisoPullup() {
+#if defined(SD_MISO)
+  gpio_pullup_en((gpio_num_t)SD_MISO);
+#endif
 }
 
 /** Deselect every other SPI slave that shares the SD bus so none holds MISO. */
@@ -947,58 +1066,56 @@ static void sdReleaseOtherChipSelects() {
 #endif
 }
 
+void sdReleaseBus() {
+  SPIClass& bus = sdBus();
+  if (bus.bus() == nullptr) {
+    return;
+  }
+#if defined(SD_CS)
+  sdRaiseCsPin(SD_CS);
+#endif
+  bus.beginTransaction(SPISettings(kSdRadioHz, MSBFIRST, SPI_MODE0));
+  bus.transfer(0xFF);
+  bus.endTransaction();
+}
+
 void sdSpiInit() {
 #if defined(SD_SCLK) && defined(SD_MISO) && defined(SD_MOSI) && defined(SD_CS)
 #if TOUCH_SHARES_TFT_SPI
   s_sdSpi.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
 #else
-  // On ESP32-S3 (v2), RFID bitbang remaps these pins — reset before reclaim.
-  // On classic ESP32 (v1), SD often shares SPI with TFT_eSPI; gpio_reset_pin
-  // after tft.init() can WDT/reboot during boot SD mount.
+  if (SPI.bus() == nullptr) {
+    // On ESP32-S3 (v2), RFID bitbang remaps these pins — reset before reclaim.
+    // On classic ESP32 (v1), SD often shares SPI with TFT_eSPI; gpio_reset_pin
+    // after tft.init() can WDT/reboot during boot SD mount.
 #if BOARD_HAS_ESP32S3
-  gpio_reset_pin((gpio_num_t)SD_SCLK);
-  gpio_reset_pin((gpio_num_t)SD_MISO);
-  gpio_reset_pin((gpio_num_t)SD_MOSI);
-  gpio_reset_pin((gpio_num_t)SD_CS);
+    gpio_reset_pin((gpio_num_t)SD_SCLK);
+    gpio_reset_pin((gpio_num_t)SD_MISO);
+    gpio_reset_pin((gpio_num_t)SD_MOSI);
+    gpio_reset_pin((gpio_num_t)SD_CS);
 #endif
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+    SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  } else {
+#if BOARD_HAS_ESP32S3
+    // The bus is already running (a radio may be using it), so SPI.begin()
+    // would do nothing. Resetting the pins here used to unplug them from the
+    // SPI peripheral; route the data pins back to the running bus instead.
+    spiAttachSCK(SPI.bus(), SD_SCLK);
+    spiAttachMISO(SPI.bus(), SD_MISO);
+    spiAttachMOSI(SPI.bus(), SD_MOSI);
+#endif
+  }
   SPI.setDataMode(SPI_MODE0);
   SPI.setBitOrder(MSBFIRST);
-  SPI.setFrequency(4000000);
+  SPI.setFrequency(kSdRadioHz);
 #endif
-#endif
-}
-
-bool sdMountChipSelect(uint8_t cs) {
-#if TOUCH_SHARES_TFT_SPI
-  return SD.begin(cs, s_sdSpi, 4000000);
-#else
-  return SD.begin(cs, SPI, 4000000);
+  sdMisoPullup();
+  sdRaiseCsPin(SD_CS);
 #endif
 }
 
-void initSDCard() {
-
-#ifdef SD_CD
-  pinMode(SD_CD, INPUT_PULLUP);
-#endif
-
-#if !BOARD_HAS_ESP32S3
-  // Classic ESP32: raise CS only. Full SD.begin is deferred — boot mount was
-  // rebooting right after the intro ("3 sd").
-#if defined(SD_CS)
-  pinMode(SD_CS, OUTPUT);
-  digitalWrite(SD_CS, HIGH);
-#endif
-  sdReleaseOtherChipSelects();
-  // Block auto-mount from settingsLoad / status bar until an SD feature asks.
-  s_sdMountGaveUp = true;
-  updateSdCardStatus();
-  return;
-#else
-  restoreSdAfterSharedSpi();
-  updateSdCardStatus();
-#endif
+bool sdMountChipSelect(uint8_t cs, uint32_t hz) {
+  return SD.begin(cs, sdBus(), hz);
 }
 
 static bool sdPinIsOkForSdMount(uint8_t pin) {
@@ -1035,9 +1152,9 @@ static void sdAddPinUnique(uint8_t* pins, int* nTry, uint8_t p) {
   }
 }
 
-/** SPI must already be SD wiring. Returns true if SD.begin succeeded. */
-static bool sdTryBeginOrder() {
-  uint8_t tryPins[3];
+/** Chip-selects to try, last good one first. Only SD_CS / SD_CS_PIN are ever
+ *  allowed, so a stale value can reorder the list but never hide the right CS. */
+static int sdChipSelectOrder(uint8_t* tryPins) {
   int nTry = 0;
   if (s_sdLastGoodCs >= 0) {
     sdAddPinUnique(tryPins, &nTry, (uint8_t)s_sdLastGoodCs);
@@ -1046,96 +1163,226 @@ static bool sdTryBeginOrder() {
   sdAddPinUnique(tryPins, &nTry, SD_CS);
 #endif
 #if defined(SD_CS_PIN)
-#if defined(CC1101_CS)
-  if (SD_CS_PIN != CC1101_CS) {
-    sdAddPinUnique(tryPins, &nTry, SD_CS_PIN);
-  }
-#else
   sdAddPinUnique(tryPins, &nTry, SD_CS_PIN);
 #endif
-#endif
+  return nTry;
+}
+
+/** SPI must already be SD wiring. Returns true if SD.begin succeeded. */
+static bool sdTryBeginOrder(uint32_t hz) {
+  uint8_t tryPins[3];
+  const int nTry = sdChipSelectOrder(tryPins);
   for (int i = 0; i < nTry; i++) {
-    if (sdMountChipSelect(tryPins[i])) {
+    if (sdMountChipSelect(tryPins[i], hz)) {
       s_sdLastGoodCs = (int8_t)tryPins[i];
       return true;
     }
+    sdFeedWatchdog();
   }
   s_sdLastGoodCs = -1;
   return false;
 }
 
-/** Soft remount: keep current SPI pinmux. Safe while CC1101/nRF24 still need the bus
- *  (same SCK/MISO/MOSI as SD on DIV V2). Only raises other chip-selects and remounts FatFS. */
-static bool sdRemountSoft() {
-  sdReleaseOtherChipSelects();
+/** Talks to the slot directly: CMD0 (GO_IDLE_STATE) at 400 kHz. Returns the R1
+ *  byte, or 0xFF when nothing answers. Only call while SD is unmounted. */
+static uint8_t sdProbeCmd0(uint8_t cs) {
+  SPIClass& bus = sdBus();
+  if (bus.bus() == nullptr) {
+    return 0xFF;
+  }
+  static const uint8_t kCmd0[6] = {0x40, 0x00, 0x00, 0x00, 0x00, 0x95};
+  sdRaiseCsPin(cs);
+  bus.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for (int i = 0; i < 10; i++) {
+    bus.transfer(0xFF);  // >= 74 clocks with CS high
+  }
+  digitalWrite(cs, LOW);
+  bus.transfer(0xFF);
+  for (uint8_t b : kCmd0) {
+    bus.transfer(b);
+  }
+  uint8_t r1 = 0xFF;
+  for (int i = 0; i < 10 && r1 == 0xFF; i++) {
+    r1 = bus.transfer(0xFF);
+  }
+  digitalWrite(cs, HIGH);
+  bus.transfer(0xFF);  // let the card release MISO
+  bus.endTransaction();
+  return r1;
+}
 
-#if defined(SD_SCLK) && defined(SD_MISO) && defined(SD_MOSI) && defined(SD_CS)
-#if TOUCH_SHARES_TFT_SPI
-  s_sdSpi.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
-#else
-  // Do not SPI.end()/gpio_reset here — that tears down CC1101 after SubGHz Init.
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
-  SPI.setDataMode(SPI_MODE0);
-  SPI.setBitOrder(MSBFIRST);
-#endif
-#endif
-
-  SD.end();
-  s_sdFsMounted = false;
-  delay(2);
-  if (sdTryBeginOrder()) {
-    s_sdFsMounted = true;
-#if !TOUCH_SHARES_TFT_SPI
-    // SD.begin() often leaves the bus at 16–40 MHz; CC1101 cannot use that.
-    SPI.setFrequency(4000000);
-#endif
-    return true;
+/** True when something on the SD chip-select answered like a card. */
+static bool sdSlotAnswers() {
+  uint8_t tryPins[3];
+  const int nTry = sdChipSelectOrder(tryPins);
+  for (int i = 0; i < nTry; i++) {
+    const uint8_t r1 = sdProbeCmd0(tryPins[i]);
+    Serial.printf("[sd] CMD0 on CS %u -> 0x%02X\n", (unsigned)tryPins[i], (unsigned)r1);
+    if (r1 != 0xFF && (r1 & 0x80) == 0) {
+      return true;
+    }
   }
   return false;
+}
+
+/** Real I/O check of the current mount (cached for a second). */
+static bool sdCardAlive() {
+  if (!s_sdFsMounted) {
+    return false;
+  }
+  const sdcard_type_t type = SD.cardType();
+  if (type == CARD_NONE || type == CARD_UNKNOWN) {
+    return false;
+  }
+  const uint32_t now = millis();
+  if (s_sdAliveValid && now - s_sdAliveCheckedMs < kSdAliveCacheMs) {
+    return true;
+  }
+  static uint8_t sector[512];
+  const bool ok = SD.readRAW(sector, 0);
+  sdReleaseBus();
+  s_sdAliveValid = ok;
+  s_sdAliveCheckedMs = now;
+  return ok;
+}
+
+static void sdSetState(SdState state) {
+  if (s_sdState != state) {
+    s_sdState = state;
+    requestStatusBarRedraw();
+  }
+}
+
+static void sdForgetMount() {
+  SD.end();
+  s_sdFsMounted = false;
+  s_sdMountHz = 0;
+  s_sdAliveValid = false;
+}
+
+/** Bus already points at the SD pins. Tries every speed, records the result. */
+static bool sdMountOnPreparedBus() {
+  bool ok = false;
+  for (uint32_t hz : kSdMountHz) {
+    sdForgetMount();
+    sdReleaseBus();
+    delay(2);
+    if (sdTryBeginOrder(hz)) {
+      s_sdFsMounted = true;
+      s_sdMountHz = hz;
+      ok = true;
+      break;
+    }
+    Serial.printf("[sd] mount at %lu kHz failed\n", (unsigned long)(hz / 1000));
+    sdFeedWatchdog();
+  }
+
+  if (ok) {
+    s_sdCardBytes = SD.cardSize();
+    s_sdAliveValid = true;
+    s_sdAliveCheckedMs = millis();
+    s_sdBackoffActive = false;
+    sdSetState(SdState::Ok);
+    Serial.printf("[sd] mounted at %lu kHz, %.1f GB\n", (unsigned long)(s_sdMountHz / 1000),
+                  (double)s_sdCardBytes / 1073741824.0);
+  } else {
+    s_sdCardBytes = 0;
+    const bool answered = sdSlotAnswers();
+    sdSetState(answered ? SdState::CantMount : SdState::NoCard);
+    s_sdBackoffActive = true;
+    s_sdBackoffStartMs = millis();
+    s_sdBackoffMs = answered ? kSdBackoffBadCardMs : kSdBackoffNoCardMs;
+    Serial.println(answered ? "[sd] card answers but will not mount (not FAT32/MBR, or card init failed)"
+                            : "[sd] no card answers on the SD chip-select");
+  }
+
+  // SD.begin() can leave the bus at 400 kHz or 16-40 MHz; CC1101 wants 4 MHz.
+  sdReleaseBus();
+#if !TOUCH_SHARES_TFT_SPI
+  SPI.setFrequency(kSdRadioHz);
+#endif
+  return ok;
+}
+
+/** One mount attempt. allowReclaim: SPI.end() + pin reset is allowed (no radio
+ *  is using the bus). Otherwise the running bus is kept as it is. */
+static bool sdMountNow(bool allowReclaim) {
+  if (s_sdFsMounted) {
+    if (sdCardAlive()) {
+      return true;
+    }
+    Serial.println("[sd] mount went stale (card reseated or bus lost) - remounting");
+    sdForgetMount();
+  }
+  if (allowReclaim) {
+    reclaimSharedSpiBus();
+  } else {
+    // Do not SPI.end()/gpio_reset here — that tears down CC1101 after SubGHz Init.
+    sdReleaseOtherChipSelects();
+    sdSpiInit();
+  }
+  return sdMountOnPreparedBus();
+}
+
+bool sdRetryNow() {
+  s_sdBackoffActive = false;
+  if (s_sdFsMounted && sdCardAlive()) {
+    s_sdCardBytes = SD.cardSize();
+    sdSetState(SdState::Ok);
+    return true;
+  }
+  return sdMountNow(true);
+}
+
+void initSDCard() {
+
+#ifdef SD_CD
+  pinMode(SD_CD, INPUT_PULLUP);
+#endif
+
+#if !BOARD_HAS_ESP32S3
+  // Classic ESP32: raise CS only. Full SD.begin is deferred — boot mount was
+  // rebooting right after the intro ("3 sd"). The first SD feature mounts it.
+#if defined(SD_CS)
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+#endif
+  sdReleaseOtherChipSelects();
+  updateSdCardStatus();
+  return;
+#else
+  restoreSdAfterSharedSpi();
+  if (s_sdState == SdState::CantMount) {
+    // Some fast A1/V30 cards are still settling right after power-up; give
+    // them one more full try before the first screen.
+    delay(250);
+    sdRetryNow();
+  }
+  updateSdCardStatus();
+#endif
 }
 
 bool isSDCardAvailable() {
 #ifdef SD_CD
   updateSdCardStatus();
   if (!sdCardPresent) {
-    return false;
-  }
-#endif
-
-  // FatFS "exists(/)" can stay true after another feature stole the SPI bus.
-  // cardType() actually talks to the card and catches a dead mount.
-  if (s_sdFsMounted) {
-    if (SD.cardType() != CARD_NONE) {
-      return true;
+    if (s_sdFsMounted) {
+      sdForgetMount();
     }
-    s_sdFsMounted = false;
-    SD.end();
-  }
-
-#if !BOARD_HAS_ESP32S3
-  if (s_sdMountGaveUp) {
+    sdSetState(SdState::NoCard);
     return false;
   }
 #endif
 
-  // Prefer a soft remount so SubGHz (CC1101 on the same SPI pins) stays alive.
-  if (sdRemountSoft()) {
+  if (s_sdFsMounted && sdCardAlive()) {
     return true;
   }
-
-  // Soft failed — pins may still be in RFID bitbang / Scanner remapped state.
-  // Only do the destructive reclaim when no radio feature owns the bus.
-  if (!feature_active) {
-    restoreSdAfterSharedSpi();
-#if !BOARD_HAS_ESP32S3
-    if (!s_sdFsMounted) {
-      s_sdMountGaveUp = true;
-      Serial.println("[sd] mount failed — will not retry until reboot");
-    }
-#endif
-    return s_sdFsMounted;
+  if (sdInBackoff()) {
+    return false;
   }
-  return false;
+  // Prefer a soft remount while a radio feature owns the bus (CC1101 on the
+  // same SPI pins stays alive); otherwise reclaim the pins fully first.
+  return sdMountNow(!feature_active);
 }
 
 void holdSdInactiveOnSharedSpi() {
@@ -1143,10 +1390,11 @@ void holdSdInactiveOnSharedSpi() {
   pinMode(SD_CS, OUTPUT);
   digitalWrite(SD_CS, HIGH);
 #endif
+  sdReleaseBus();
 #if !TOUCH_SHARES_TFT_SPI
   SPI.setDataMode(SPI_MODE0);
   SPI.setBitOrder(MSBFIRST);
-  SPI.setFrequency(4000000);
+  SPI.setFrequency(kSdRadioHz);
 #endif
 }
 
@@ -1168,8 +1416,9 @@ void reclaimSharedSpiBus() {
   digitalWrite(PN532_SS, HIGH);
 #endif
 
-  SD.end();
-  s_sdFsMounted = false;
+  sdForgetMount();
+  // SD.end() sends CMD0; clock one byte so the card stops driving MISO.
+  sdReleaseBus();
 
 #if !TOUCH_SHARES_TFT_SPI
   SPI.end();
@@ -1216,25 +1465,26 @@ void reclaimSharedSpiBus() {
 #endif
   SPI.setDataMode(SPI_MODE0);
   SPI.setBitOrder(MSBFIRST);
-  SPI.setFrequency(4000000);
+  SPI.setFrequency(kSdRadioHz);
 #endif
 #else
 #if defined(SD_SCLK) && defined(SD_MISO) && defined(SD_MOSI) && defined(SD_CS)
   s_sdSpi.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
 #endif
 #endif
+  // SPI.begin() turns the MISO pull-up off; idle MISO must read 0xFF.
+  sdMisoPullup();
   delay(2);
 }
 
 void restoreSdAfterSharedSpi() {
   // Full reclaim + remount for menu/SD features after leaving SPI radios.
+  // While a failed mount is backing off, only the bus is reclaimed so leaving
+  // a radio screen with a bad card does not stall for seconds every time.
   reclaimSharedSpiBus();
   delay(5);
-  if (sdTryBeginOrder()) {
-    s_sdFsMounted = true;
-#if !TOUCH_SHARES_TFT_SPI
-    SPI.setFrequency(4000000);
-#endif
+  if (!sdInBackoff()) {
+    sdMountOnPreparedBus();
   }
   requestStatusBarRedraw();
 }
@@ -1571,14 +1821,16 @@ void terminalLoop() {
 }
 
 namespace AppSettingsUI {
-static constexpr int top = 46, rowH = 29, count = 7;
+static constexpr int top = 46, rowH = 25, count = 8;
 static const char* labels[count] = {
-  "Brightness", "Theme", "Accent", "Status LED", "Background scan", "Detection sound", "Test sound"
+  "Brightness", "Theme", "Accent", "Status LED", "Background scan", "Detection sound", "Test sound",
+  "SD card"
 };
+static constexpr int kSdRow = 7;
 static int selected = 0;
 static bool dirty = false, redraw = false, touchArmed = false, opening = true;
 static bool wasDown[5] = {};
-static char message[40] = "Tap a row or use the keys";
+static char message[64] = "Tap a row or use the keys";
 
 static const char* themeName(Theme theme) {
   switch (theme) {
@@ -1618,13 +1870,23 @@ static void draw() {
       case 3: snprintf(value, sizeof(value), "%s", s.neopixelEnabled ? "On" : "Off"); break;
       case 4: snprintf(value, sizeof(value), "%s", s.autoWifiScan || s.autoBleScan ? "On" : "Off"); break;
       case 5: snprintf(value, sizeof(value), "%s", !DetectionAlerts::available() ? "No buzzer" : s.detectionSound ? "On" : "Muted"); break;
-      default: snprintf(value, sizeof(value), "%s", s.detectionSound ? "Play" : "Muted"); break;
+      case 6: snprintf(value, sizeof(value), "%s", s.detectionSound ? "Play" : "Muted"); break;
+      default: sdStateShort(value, sizeof(value)); break;
     }
     tft.setTextDatum(MR_DATUM);
     tft.drawString(value, tft.width() - 12, y + rowH / 2, 2);
   }
   tft.setTextFont(1); tft.setTextDatum(TL_DATUM); tft.setTextColor(UI_DIM_TEXT, UI.bg);
-  tft.drawString(message, 10, top + count * rowH + 10, 1);
+  // Long hints (the SD state) wrap onto a second line at a space.
+  const int msgY = top + count * rowH + 4, maxW = tft.width() - 20;
+  String first = message, second = "";
+  if (tft.textWidth(first, 1) > maxW) {
+    int cut = first.length();
+    while (cut > 0 && (first[cut - 1] != ' ' || tft.textWidth(first.substring(0, cut - 1), 1) > maxW)) --cut;
+    if (cut > 0) { second = first.substring(cut); first = first.substring(0, cut - 1); }
+  }
+  tft.drawString(first, 10, msgY, 1);
+  if (second.length()) tft.drawString(second, 10, msgY + 10, 1);
   setTouchNavLabels("-", "Down", "Save", "Up", "+");
   redrawTouchButtonBar();
   redraw = false;
@@ -1661,6 +1923,16 @@ static void change(int direction) {
     case 6:
       hint(DetectionAlerts::preview() ? "Playing two short chirps" : "Enable sound to test the buzzer");
       return;
+    case kSdRow: {
+      // Re-check the card now (no radio runs on this screen).
+      hint("Checking SD card...");
+      draw();
+      sdRetryNow();
+      char state[64];
+      sdStateText(state, sizeof(state));
+      hint(state);
+      return;
+    }
   }
   dirty = true;
   hint("Changed - Save to keep settings");
@@ -2579,6 +2851,255 @@ void loop() {
 }
 
 } // namespace SdFileManager
+
+// ───────────────────────────────────────────────────────────── SD Test ──
+// Tools > SD Test: what the firmware sees in the SD slot (state, card type,
+// size, free space, mount speed) and a small write/read check of a temp file.
+// LEFT = Retry (fresh mount), RIGHT = run the test again, SELECT = exit.
+namespace SdTest {
+
+static constexpr const char* kTestPath = "/sdtest.tmp";
+static constexpr int kTestBlocks = 8;  // 8 x 512 B = 4 KB
+static constexpr int kTop = 44;
+
+struct Report {
+  char state[64];
+  char type[16];
+  char size[24];
+  char space[40];
+  char bus[16];
+  char rw[48];
+  char hint[128];
+  bool rwOk;
+};
+static Report s_report;
+
+static const char* cardTypeName(sdcard_type_t type) {
+  switch (type) {
+    case CARD_MMC:  return "MMC";
+    case CARD_SD:   return "SDSC";
+    case CARD_SDHC: return "SDHC/SDXC";
+    case CARD_UNKNOWN: return "Unknown";
+    default: return "-";
+  }
+}
+
+static void fmtGb(char* out, size_t n, uint64_t bytes) {
+  snprintf(out, n, "%.1f GB", (double)bytes / 1073741824.0);
+}
+
+static uint8_t patternByte(int block, int i) {
+  return (uint8_t)((block * 131 + i * 31 + 7) & 0xFF);
+}
+
+/** Writes 4 KB, reads it back, compares, deletes. Fills s_report.rw. */
+static bool writeReadTest() {
+  static uint8_t buf[512];
+  SD.remove(kTestPath);
+
+  const uint32_t w0 = millis();
+  File f = SD.open(kTestPath, FILE_WRITE);
+  if (!f) {
+    snprintf(s_report.rw, sizeof(s_report.rw), "FAIL: can't create file");
+    return false;
+  }
+  bool ok = true;
+  for (int b = 0; b < kTestBlocks && ok; b++) {
+    for (int i = 0; i < 512; i++) buf[i] = patternByte(b, i);
+    ok = f.write(buf, sizeof(buf)) == sizeof(buf);
+  }
+  f.close();
+  const uint32_t wMs = millis() - w0;
+  if (!ok) {
+    SD.remove(kTestPath);
+    snprintf(s_report.rw, sizeof(s_report.rw), "FAIL: write error");
+    return false;
+  }
+
+  const uint32_t r0 = millis();
+  File g = SD.open(kTestPath, FILE_READ);
+  if (!g) {
+    SD.remove(kTestPath);
+    snprintf(s_report.rw, sizeof(s_report.rw), "FAIL: can't reopen file");
+    return false;
+  }
+  int badBlock = -1;
+  for (int b = 0; b < kTestBlocks && badBlock < 0; b++) {
+    if (g.read(buf, sizeof(buf)) != sizeof(buf)) {
+      badBlock = b;
+      break;
+    }
+    for (int i = 0; i < 512; i++) {
+      if (buf[i] != patternByte(b, i)) {
+        badBlock = b;
+        break;
+      }
+    }
+  }
+  g.close();
+  const uint32_t rMs = millis() - r0;
+  SD.remove(kTestPath);
+  sdReleaseBus();
+
+  if (badBlock >= 0) {
+    snprintf(s_report.rw, sizeof(s_report.rw), "FAIL: data wrong in block %d", badBlock);
+    return false;
+  }
+  snprintf(s_report.rw, sizeof(s_report.rw), "PASS 4 KB  w %lums  r %lums",
+           (unsigned long)wMs, (unsigned long)rMs);
+  return true;
+}
+
+static void drawChrome() {
+  setTouchButtonInputEnabled(true);
+  setTouchNavLabels("Retry", "-", "Exit", "-", "Test");
+  if (featureHasTouchNavBar()) {
+    featureClearContent(TFT_BLACK);
+  } else {
+    tft.fillScreen(TFT_BLACK);
+  }
+  setStatusTitle("SD", "TEST");
+  drawStatusBar(readBatteryVoltage(), true);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(UI_ICON, TFT_BLACK);
+  tft.drawString("// SD TEST", 6, 28, 2);
+  tft.drawFastHLine(0, 38, tft.width(), UI_LINE);
+  tft.setTextDatum(TL_DATUM);
+  redrawTouchButtonBar();
+}
+
+static void clearBody() {
+  const int bottom = touchNavContentBottomY();
+  tft.fillRect(0, kTop, tft.width(), bottom - kTop, TFT_BLACK);
+}
+
+static void drawBusy(const char* text) {
+  clearBody();
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(UI_TEXT, TFT_BLACK);
+  tft.drawString(text, 8, kTop + 8, 2);
+}
+
+/** Draws text in font, wrapping once at a space; returns the next y. */
+static int drawWrapped(const char* text, int x, int y, uint8_t font, int lineH) {
+  const int maxW = tft.width() - x - 6;
+  String first = text, second = "";
+  if (tft.textWidth(first, font) > maxW) {
+    int cut = first.length();
+    while (cut > 0 && (first[cut - 1] != ' ' || tft.textWidth(first.substring(0, cut - 1), font) > maxW)) --cut;
+    if (cut > 0) {
+      second = first.substring(cut);
+      first = first.substring(0, cut - 1);
+    }
+  }
+  tft.drawString(first, x, y, font);
+  y += lineH;
+  if (second.length()) {
+    tft.drawString(second, x, y, font);
+    y += lineH;
+  }
+  return y;
+}
+
+static void drawRow(int y, const char* label, const char* value, uint16_t color) {
+  tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
+  tft.drawString(label, 8, y + 4, 1);
+  tft.setTextColor(color, TFT_BLACK);
+  tft.drawString(value, 56, y, 2);
+}
+
+static void drawReport() {
+  clearBody();
+  tft.setTextDatum(TL_DATUM);
+  int y = kTop + 2;
+
+  const SdState st = sdState();
+  const uint16_t stateColor = st == SdState::Ok ? UI_ICON : (st == SdState::CantMount ? UI_WARN : TFT_RED);
+  tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
+  tft.drawString("STATE", 8, y, 1);
+  y += 11;
+  tft.setTextColor(stateColor, TFT_BLACK);
+  y = drawWrapped(s_report.state, 8, y, 2, 17) + 4;
+
+  drawRow(y, "Type", s_report.type, UI_TEXT);  y += 19;
+  drawRow(y, "Size", s_report.size, UI_TEXT);  y += 19;
+  drawRow(y, "Free", s_report.space, UI_TEXT); y += 19;
+  drawRow(y, "Bus", s_report.bus, UI_TEXT);    y += 19;
+  drawRow(y, "Test", s_report.rw, s_report.rwOk ? UI_ICON : (st == SdState::Ok ? TFT_RED : UI_DIM_TEXT));
+  y += 24;
+
+  tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
+  drawWrapped(s_report.hint, 8, y, 1, 10);
+}
+
+static void runTest(bool freshMount) {
+  memset(&s_report, 0, sizeof(s_report));
+  drawBusy(freshMount ? "Mounting SD card..." : "Checking SD card...");
+  const bool mounted = freshMount ? sdRetryNow() : isSDCardAvailable();
+  sdStateText(s_report.state, sizeof(s_report.state));
+
+  if (!mounted) {
+    snprintf(s_report.type, sizeof(s_report.type), "-");
+    snprintf(s_report.size, sizeof(s_report.size), "-");
+    snprintf(s_report.space, sizeof(s_report.space), "-");
+    snprintf(s_report.bus, sizeof(s_report.bus), "-");
+    snprintf(s_report.rw, sizeof(s_report.rw), "Skipped (not mounted)");
+    if (sdState() == SdState::CantMount) {
+      snprintf(s_report.hint, sizeof(s_report.hint),
+               "The card answers but has no FAT32 the device can read. Format it FAT32 (MBR, not exFAT/GPT), then Retry.");
+    } else {
+      snprintf(s_report.hint, sizeof(s_report.hint),
+               "No card answered. Push the card in until it clicks, then Retry.");
+    }
+    drawReport();
+    return;
+  }
+
+  snprintf(s_report.type, sizeof(s_report.type), "%s", cardTypeName(SD.cardType()));
+  fmtGb(s_report.size, sizeof(s_report.size), SD.cardSize());
+  snprintf(s_report.bus, sizeof(s_report.bus), "%lu MHz", (unsigned long)(sdMountedSpiHz() / 1000000));
+
+  drawBusy("Reading free space...");
+  const uint64_t total = SD.totalBytes();
+  const uint64_t used = SD.usedBytes();
+  char freeGb[16], totalGb[16];
+  fmtGb(freeGb, sizeof(freeGb), total > used ? total - used : 0);
+  fmtGb(totalGb, sizeof(totalGb), total);
+  snprintf(s_report.space, sizeof(s_report.space), "%s of %s", freeGb, totalGb);
+
+  drawBusy("Write/read test...");
+  s_report.rwOk = writeReadTest();
+  snprintf(s_report.hint, sizeof(s_report.hint), "%s",
+           s_report.rwOk ? "Card works. LEFT = fresh mount, RIGHT = test again."
+                         : "Card mounts but the file test failed. Try another card or reformat FAT32.");
+  drawReport();
+}
+
+void setup() {
+  // Do not take the press that opened the tool as Exit.
+  const uint32_t t0 = millis();
+  while (isButtonPressed(BTN_SELECT) && millis() - t0 < 1000) {
+    delay(10);
+  }
+  drawChrome();
+  runTest(true);
+}
+
+void loop() {
+  maintainTouchNavBar();
+  if (feature_exit_requested || featureExitButtonPressed()) {
+    feature_exit_requested = true;
+    return;
+  }
+  if (isButtonPressedEdge(BTN_LEFT)) {
+    runTest(true);
+  } else if (isButtonPressedEdge(BTN_RIGHT)) {
+    runTest(false);
+  }
+  delay(20);
+}
+
+}  // namespace SdTest
 
 namespace TouchCalib {
 static int stepIdx = 0;

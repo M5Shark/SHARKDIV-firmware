@@ -48,8 +48,37 @@ void requestStatusBarRedraw();
 /** Init NimBLE once (releases unused Classic BT RAM first). Safe to call repeatedly. */
 bool ensureBleStackReady();
 
-/** Allow another SD mount attempt (clears v1 boot "gave up" latch). */
+/** Allow the next isSDCardAvailable() to try a mount right away (clears the
+ *  retry back-off and the v1 boot deferral). Does not touch the bus itself. */
 void sdRetryMount();
+
+/** What the firmware knows about the SD slot, from the last mount attempt. */
+enum class SdState : uint8_t {
+  Unknown,    // not tried yet (v1 defers the boot mount)
+  Ok,         // FAT filesystem mounted
+  NoCard,     // nothing answered on the SD chip-select
+  CantMount,  // a card answered but SD.begin() failed at every speed
+};
+SdState sdState();
+/** Full state line: "SD OK 29.7GB", "No card",
+ *  "Card found but can't mount (format FAT32)". */
+void sdStateText(char* out, size_t n);
+/** Short value for tight rows: "OK 29.7GB", "No card", "Can't mount". */
+void sdStateShort(char* out, size_t n);
+/** User-asked retry (Settings, SD Test, home SD indicator): ignores the
+ *  back-off and may fully reclaim the shared SPI pins when no radio feature
+ *  owns them. Blocks for at most a few seconds; feeds the task watchdog. */
+bool sdRetryNow();
+/** SPI clock the current mount uses (0 when not mounted). */
+uint32_t sdMountedSpiHz();
+/** With every chip-select high, clock one 0xFF byte so the SD card lets go
+ *  of MISO (cards keep driving it after CS rises until they see a clock). */
+void sdReleaseBus();
+
+namespace SdTest {
+  void setup();
+  void loop();
+}
 
 extern bool feature_exit_requested;
 
@@ -86,8 +115,11 @@ void setTouchNavLabels(const char* left, const char* down, const char* center,
                        const char* up, const char* right);
 bool initPcf8574Buttons();
 uint8_t getPcf8574Address();
+/** Point the shared SPI bus at the SD pins without tearing it down (safe while
+ *  a radio feature is running). Prefer isSDCardAvailable() for mounting. */
 void sdSpiInit();
-bool sdMountChipSelect(uint8_t cs);
+/** Low-level: SD.begin() on one chip-select at the given clock. */
+bool sdMountChipSelect(uint8_t cs, uint32_t hz = 4000000);
 
 extern float currentBatteryVoltage;
 

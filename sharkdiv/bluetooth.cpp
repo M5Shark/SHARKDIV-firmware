@@ -5422,6 +5422,8 @@ static void esbFlushRx() {
 }
 
 static void esbInitRadioSpi() {
+  // After SD writes the card keeps driving MISO until it sees a clock.
+  sdReleaseBus();
 #if defined(SD_SCLK) && defined(SD_MISO) && defined(SD_MOSI)
   SPI.begin(NRF24_SPI_SCK, NRF24_SPI_MISO, NRF24_SPI_MOSI, NRF24_SPI_SS);
 #else
@@ -5477,23 +5479,9 @@ static bool esbMountSd() {
   if (!esbSwitchToSdSpi()) {
     return false;
   }
-#ifdef SD_CS
-  if (SD.begin(SD_CS)) {
-    return true;
-  }
-#endif
-#ifdef SD_CS_PIN
-#ifdef CC1101_CS
-  if (SD_CS_PIN != CC1101_CS && SD.begin(SD_CS_PIN)) {
-    return true;
-  }
-#else
-  if (SD.begin(SD_CS_PIN)) {
-    return true;
-  }
-#endif
-#endif
-  return false;
+  // Shared helper (soft mount while the nRF24 owns the bus, 4 MHz then 1 MHz).
+  // A direct SD.begin() here was invisible to the shared mount state.
+  return isSDCardAvailable();
 }
 
 static bool esbEnsureDir() {

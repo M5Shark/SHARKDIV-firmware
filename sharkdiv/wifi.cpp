@@ -164,7 +164,7 @@ static QueueHandle_t pcapWriteQ = nullptr;
 
 static bool pcapMountSD() {
   if (pcapMounted) {
-    if (SD.cardType() != CARD_NONE) return true;
+    if (isSDCardAvailable()) return true;  // real I/O check, not the saved card type
     pcapMounted = false;
   }
   pcapMounted = isSDCardAvailable();
@@ -2962,7 +2962,7 @@ static bool cp_sd_mounted = false;
 
 static bool cpMountSD() {
   if (cp_sd_mounted) {
-    if (SD.cardType() != CARD_NONE) return true;
+    if (isSDCardAvailable()) return true;  // real I/O check, not the saved card type
     cp_sd_mounted = false;
   }
   cp_sd_mounted = isSDCardAvailable();
