@@ -925,7 +925,9 @@ bool isTouchNavButtonPressedEdge(int buttonPin) {
   return false;
 }
 
-bool isButtonPressedEdge(int buttonPin) {
+// Physical keys (PCF8574) and VM serial keys only; the touch bar is not read.
+// For screens that hit-test the touch bar themselves from one touch sample.
+static bool isPhysicalButtonPressedEdge(int buttonPin) {
 #if DIV_VM_BUILD
   if (vmButtonPressed(buttonPin)) {
     return true;
@@ -942,7 +944,14 @@ bool isButtonPressedEdge(int buttonPin) {
     }
   }
 #endif
+  (void)buttonPin;
+  return false;
+}
 
+bool isButtonPressedEdge(int buttonPin) {
+  if (isPhysicalButtonPressedEdge(buttonPin)) {
+    return true;
+  }
   return isTouchNavButtonPressedEdge(buttonPin);
 }
 
@@ -5396,22 +5405,67 @@ static void runFlockTileApp() {
       if (featureExitButtonPressed()) break;
     }
     flock_menu::exit();
-    delay(400);   // drain the exit tap so the list does not relaunch
+    // Wait for the Exit finger to lift, then let its tap latch expire, so the
+    // list does not read the same press as Open again.
+    int rx, ry;
+    while (readTouchXYDismiss(rx, ry)) delay(10);
+    delay(400);
+    resetTouchNavHeldState();
   };
 
   // List geometry, shared by drawing and touch: 9 rows of 22 px on a 25 px
   // pitch under the caption line, clear of the nav bar.
   const int rowX = 8, rowW = tft.width() - 16, rowH = 22, rowPitch = 25, rowY0 = 36;
 
+  auto drawRow = [&](int i, bool sel) {
+    const int cy = rowY0 + i * rowPitch;
+    tft.fillRect(rowX, cy, rowW, rowH, TFT_BLACK);
+    drawSharkTile(rowX, cy, rowW, rowH, sel);
+    if (kFlockTools[i].icon)
+      tft.drawBitmap(rowX + 8, cy + (rowH - 16) / 2, kFlockTools[i].icon, 16, 16,
+                     sel ? TFT_BLACK : UI_ICON);
+    drawBrandRowLabel(rowX + 32, cy + 16, kFlockTools[i].name, sel ? TFT_BLACK : UI_TEXT);
+    tft.setTextDatum(MR_DATUM);
+    tft.setTextColor(sel ? TFT_BLACK : UI_DIM_TEXT);
+    tft.drawString(sel ? "OPEN" : kFlockTools[i].tag, rowX + rowW - 8, cy + rowH / 2);
+    tft.setTextDatum(TL_DATUM);
+  };
+
+  // What a touch point lands on: a list row (0..n-1), the header (kHeader),
+  // a nav bar key (kNav + slot 0..4) or nothing (kNone).
+  constexpr int kNone = -1, kHeader = -2, kNav = 100;
+  auto touchTarget = [&](int x, int y) -> int {
+    if (y >= touchNavContentBottomY()) {
+      int slot = x / (tft.width() / 5);
+      if (slot < 0) slot = 0;
+      if (slot > 4) slot = 4;
+      return kNav + slot;
+    }
+    if (y < rowY0 - 2) return kHeader;
+    for (int i = 0; i < listCount; i++) {
+      const int cy = rowY0 + i * rowPitch;
+      if (x >= rowX && x <= rowX + rowW && y >= cy && y <= cy + rowH) return i;
+    }
+    return kNone;
+  };
+
   int cursor = 0;
   bool redraw = true;
   feature_active = true;             // nav bar must work inside the list
   feature_exit_requested = false;
+  auto moveCursor = [&](int step) {
+    const int prev = cursor;
+    cursor = (cursor + step + listCount) % listCount;
+    drawRow(prev, false);            // repaint only the two rows that changed
+    drawRow(cursor, true);
+  };
+
   for (;;) {
     if (redraw) {
       redraw = false;
       setTouchButtonInputEnabled(true);
-      setTouchNavLabels("Home", "Next", "Open", "Prev", nullptr);
+      // Same order as the other menus: [Home] [Prev] [Open] [Next]. Issue #2.
+      setTouchNavLabels("Home", "Prev", "Open", "Next", nullptr);
       featureClearContent(TFT_BLACK);
       drawBrandGrid(34, touchNavContentBottomY());
       setStatusTitle("FLOCK");
@@ -5424,80 +5478,80 @@ static void runFlockTileApp() {
       tft.setTextDatum(TR_DATUM);
       tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
       tft.drawString(String(listCount) + " TOOLS", rowX + rowW, 24);
+      tft.setTextDatum(TL_DATUM);
       // One row per tool: real icon, bold label, a short tag on the right
       // (OPEN on the focused row).
-      for (int i = 0; i < listCount; i++) {
-        const int cy = rowY0 + i * rowPitch;
-        const bool sel = (i == cursor);
-        drawSharkTile(rowX, cy, rowW, rowH, sel);
-        if (kFlockTools[i].icon)
-          tft.drawBitmap(rowX + 8, cy + (rowH - 16) / 2, kFlockTools[i].icon, 16, 16,
-                         sel ? TFT_BLACK : UI_ICON);
-        drawBrandRowLabel(rowX + 32, cy + 16, kFlockTools[i].name, sel ? TFT_BLACK : UI_TEXT);
-        tft.setTextDatum(MR_DATUM);
-        tft.setTextColor(sel ? TFT_BLACK : UI_DIM_TEXT);
-        tft.drawString(sel ? "OPEN" : kFlockTools[i].tag, rowX + rowW - 8, cy + rowH / 2);
-        tft.setTextDatum(TL_DATUM);
-      }
+      for (int i = 0; i < listCount; i++) drawRow(i, i == cursor);
       setupTouchscreen();
       redrawTouchButtonBar();
     }
 
-    // SELECT opens the highlighted tool; it must not be consumed by the
-    // generic SELECT-as-exit helper before the launch check below.
-    if (feature_exit_requested || isButtonPressedEdge(BTN_LEFT)) {
-      int hx, hy;
-      while (readTouchXYDismiss(hx, hy)) delay(10);
-      delay(350);
+    // Physical keys (other boards / VM). The touch bar is NOT read here: the
+    // touch block below hit-tests it, so one tap has exactly one reader.
+    // (Several readers raced for the same tap: Home was often swallowed, or
+    // a light first sample landed on the Flock Settings row. Issue #1/#2.)
+    if (feature_exit_requested || isPhysicalButtonPressedEdge(BTN_LEFT)) {
       break;
     }
-    if (isButtonPressedEdge(BTN_UP)) {
-      cursor = (cursor + listCount - 1) % listCount;
-      redraw = true;
-      continue;
-    }
-    if (isButtonPressedEdge(BTN_DOWN)) {
-      cursor = (cursor + 1) % listCount;
-      redraw = true;
-      continue;
-    }
-    if (isButtonPressedEdge(BTN_SELECT)) {
+    if (isPhysicalButtonPressedEdge(BTN_UP)) { moveCursor(-1); continue; }
+    if (isPhysicalButtonPressedEdge(BTN_DOWN)) { moveCursor(+1); continue; }
+    if (isPhysicalButtonPressedEdge(BTN_SELECT)) {
       launchItem(cursor);
       feature_active = true;
       feature_exit_requested = false;
       redraw = true;
       continue;
     }
+
     int tx, ty;
     if (readTouchXY(tx, ty)) {
+      // The first sample of a press can be light and land a few pixels off;
+      // act only if a firmer second sample agrees (a very quick tap that is
+      // already gone keeps its first sample).
       delay(30);
-      if (ty < rowY0 - 2) {          // header / caption tap = home
-        delay(300);
-        break;
+      int target = touchTarget(tx, ty);
+      int t2x, t2y;
+      if (readTouchXY(t2x, t2y) && touchTarget(t2x, t2y) != target) {
+        target = kNone;
       }
-      for (int i = 0; i < listCount; i++) {
-        const int cy = rowY0 + i * rowPitch;
-        if (tx >= rowX && tx <= rowX + rowW && ty >= cy && ty <= cy + rowH) {
-          launchItem(i);
-          feature_active = true;
-          feature_exit_requested = false;
-          redraw = true;
-          break;
-        }
+      bool leave = false;
+      if (target == kHeader || target == kNav + 0) {        // Home
+        leave = true;
+      } else if (target == kNav + 1) {                      // Prev
+        moveCursor(-1);
+      } else if (target == kNav + 3) {                      // Next
+        moveCursor(+1);
+      } else if (target == kNav + 2 || (target >= 0 && target < listCount)) {
+        launchItem(target == kNav + 2 ? cursor : target);   // Open / row tap
+        if (target >= 0) cursor = target;
+        feature_active = true;
+        feature_exit_requested = false;
+        redraw = true;
       }
-      // swallow the tap
+      // swallow the rest of the tap
       while (readTouchXYDismiss(tx, ty)) delay(10);
-      delay(150);
+      if (leave) break;
+      delay(120);
     }
     delay(15);
   }
 
+  // Leave cleanly: drain the Home tap, then make the home screen repaint in
+  // full. displayMenu() only redraws changed tiles while menu_initialized is
+  // set, which left Flock rows showing under the home tiles. Issue #1/#2.
+  {
+    int hx, hy;
+    while (readTouchXYDismiss(hx, hy)) delay(10);
+    delay(250);
+  }
   setTouchButtonInputEnabled(false);
   setTouchNavLabels(nullptr, nullptr, nullptr, nullptr, nullptr);
   resetTouchNavHeldState();
   feature_active = false;
   feature_exit_requested = false;
   is_main_menu = false;
+  menu_initialized = false;
+  last_menu_index = -1;
   displayMenu();
   delay(200);
 }
