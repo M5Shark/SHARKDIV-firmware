@@ -166,7 +166,7 @@ const char *subghz_submenu_items[subghz_NUM_SUBMENU_ITEMS] = {
     "SDR Spectrum",
     "Back to Main Menu"};
 
-constexpr int TOOLS_BASE_ITEMS = 9;
+constexpr int TOOLS_BASE_ITEMS = 10;
 constexpr int TOOLS_MAX_USER_APPS = 4;
 const int tools_NUM_SUBMENU_ITEMS = TOOLS_BASE_ITEMS + TOOLS_MAX_USER_APPS;
 const char *tools_submenu_items[tools_NUM_SUBMENU_ITEMS] = {
@@ -174,6 +174,7 @@ const char *tools_submenu_items[tools_NUM_SUBMENU_ITEMS] = {
     "Update Firmware",
     "Touch Calibrate",
     "SD File Manager",
+    "SD Test",
     "Snake",
     "Reaction Test",
     "QR Code",
@@ -318,6 +319,7 @@ const unsigned char *tools_submenu_icons[tools_NUM_SUBMENU_ITEMS] = {
     bitmap_icon_bash,
     bitmap_icon_follow,
     bitmap_icon_undo,
+    bitmap_icon_sdcard,
     bitmap_icon_sdcard,
     bitmap_icon_stat,
     bitmap_icon_dialog,
@@ -923,7 +925,9 @@ bool isTouchNavButtonPressedEdge(int buttonPin) {
   return false;
 }
 
-bool isButtonPressedEdge(int buttonPin) {
+// Physical keys (PCF8574) and VM serial keys only; the touch bar is not read.
+// For screens that hit-test the touch bar themselves from one touch sample.
+static bool isPhysicalButtonPressedEdge(int buttonPin) {
 #if DIV_VM_BUILD
   if (vmButtonPressed(buttonPin)) {
     return true;
@@ -940,7 +944,14 @@ bool isButtonPressedEdge(int buttonPin) {
     }
   }
 #endif
+  (void)buttonPin;
+  return false;
+}
 
+bool isButtonPressedEdge(int buttonPin) {
+  if (isPhysicalButtonPressedEdge(buttonPin)) {
+    return true;
+  }
   return isTouchNavButtonPressedEdge(buttonPin);
 }
 
@@ -1289,16 +1300,56 @@ static void drawHomeTile(int i, bool sel) {
 }
 
 // Home footer: SD card and chip temperature as read now, plus the tap hint.
+static void drawHomeFooter();
+
+// Tap on the home footer SD label or the status bar SD alert: mount again now
+// and show the result for a moment.
+static bool homeSdTapRetry(int x, int y) {
+    const bool onFooterSd = y >= tft.height() - 28 && x < 72;
+    const bool onBarAlert = y < 20 && x < 142 && sdState() != SdState::Ok;
+    if (!onFooterSd && !onBarAlert) {
+        return false;
+    }
+    const int fy = tft.height() - 28;
+    tft.fillRect(0, fy + 1, tft.width(), 27, UI_BG);
+    tft.setTextFont(1);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(UI_TEXT, UI_BG);
+    tft.drawString("Checking SD card...", 8, fy + 15);
+    sdRetryNow();
+    char msg[64];
+    switch (sdState()) {
+        case SdState::Ok:        sdStateText(msg, sizeof(msg)); break;
+        case SdState::CantMount: snprintf(msg, sizeof(msg), "Can't mount: format FAT32"); break;
+        default:                 snprintf(msg, sizeof(msg), "No card"); break;
+    }
+    tft.fillRect(0, fy + 1, tft.width(), 27, UI_BG);
+    tft.setTextColor(sdState() == SdState::Ok ? UI_TEXT : UI_WARN, UI_BG);
+    tft.drawString(msg, 8, fy + 15);
+    tft.setTextDatum(TL_DATUM);
+    drawStatusBar(currentBatteryVoltage, true, true);
+    const uint32_t t0 = millis();
+    while (isTouchDownDismiss() && millis() - t0 < 1500) {
+        delay(10);
+    }
+    delay(1200);
+    drawHomeFooter();
+    return true;
+}
+
 static void drawHomeFooter() {
     const int y = tft.height() - 28;
     tft.fillRect(0, y, tft.width(), 28, UI_BG);
     tft.drawFastHLine(0, y, tft.width(), UI_LINE);
+    const SdState sd = sdState();
+    const char* sdLabel = sd == SdState::Ok ? "SD OK" : sd == SdState::NoCard ? "NO SD"
+                        : sd == SdState::CantMount ? "SD ERR" : "SD";
     tft.drawBitmap(8, y + 7, sdCardPresent ? bitmap_icon_sdcard : bitmap_icon_nullsdcard,
-                   16, 16, sdCardPresent ? UI_TEXT : UI_DIM_TEXT);
+                   16, 16, sd == SdState::CantMount ? UI_WARN : sdCardPresent ? UI_TEXT : UI_DIM_TEXT);
     tft.setTextFont(1);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(UI_TEXT, UI_BG);
-    tft.drawString(sdCardPresent ? "SD" : "NO SD", 28, y + 15);
+    tft.drawString(sdLabel, 28, y + 15);
     const float t = readInternalTemperature();
     // 53.33 is the sensor's "no reading" value; don't show it as a temperature.
     tft.drawString(!isfinite(t) || fabs(t - 53.33f) < 0.51f ? String("--C") : String((int)t) + "C", 76, y + 15);
@@ -4105,12 +4156,13 @@ constexpr int TOOLS_IDX_TERMINAL = 0;
 constexpr int TOOLS_IDX_UPDATE   = 1;
 constexpr int TOOLS_IDX_TOUCH    = 2;
 constexpr int TOOLS_IDX_SD_FILES = 3;
-constexpr int TOOLS_IDX_SNAKE    = 4;
-constexpr int TOOLS_IDX_REACTION = 5;
-constexpr int TOOLS_IDX_QR       = 6;
-constexpr int TOOLS_IDX_CHANALYZE = 7;
+constexpr int TOOLS_IDX_SD_TEST  = 4;
+constexpr int TOOLS_IDX_SNAKE    = 5;
+constexpr int TOOLS_IDX_REACTION = 6;
+constexpr int TOOLS_IDX_QR       = 7;
+constexpr int TOOLS_IDX_CHANALYZE = 8;
 constexpr int TOOLS_IDX_SETTINGS = -1;
-constexpr int TOOLS_IDX_BACK     = 8;
+constexpr int TOOLS_IDX_BACK     = 9;
 
 static void runToolsFeatureExitCleanup() {
     in_sub_menu = true;
@@ -4164,6 +4216,9 @@ static void launchToolsFeature(int idx) {
             break;
         case TOOLS_IDX_SD_FILES:
             runToolsFeature(idx, SdFileManager::setup, SdFileManager::loop);
+            break;
+        case TOOLS_IDX_SD_TEST:
+            runToolsFeature(idx, SdTest::setup, SdTest::loop);
             break;
         case TOOLS_IDX_SNAKE:
             runToolsFeature(idx, SnakeGame::snakeSetup, SnakeGame::snakeLoop);
@@ -5248,6 +5303,11 @@ void handleButtons() {
         if (!feature_active && (millis() - lastTouchTime >= touchFeedbackDelay)) {
             int x, y;
             if (!readTouchXY(x, y)) { return; }
+            if (homeSdTapRetry(x, y)) {
+                lastTouchTime = millis();
+                last_interaction_time = millis();
+                return;
+            }
             delay(10);
         for (int i = 0; i < NUM_MENU_ITEMS; i++) {
                 int column = i / 4;
@@ -5345,22 +5405,67 @@ static void runFlockTileApp() {
       if (featureExitButtonPressed()) break;
     }
     flock_menu::exit();
-    delay(400);   // drain the exit tap so the list does not relaunch
+    // Wait for the Exit finger to lift, then let its tap latch expire, so the
+    // list does not read the same press as Open again.
+    int rx, ry;
+    while (readTouchXYDismiss(rx, ry)) delay(10);
+    delay(400);
+    resetTouchNavHeldState();
   };
 
   // List geometry, shared by drawing and touch: 9 rows of 22 px on a 25 px
   // pitch under the caption line, clear of the nav bar.
   const int rowX = 8, rowW = tft.width() - 16, rowH = 22, rowPitch = 25, rowY0 = 36;
 
+  auto drawRow = [&](int i, bool sel) {
+    const int cy = rowY0 + i * rowPitch;
+    tft.fillRect(rowX, cy, rowW, rowH, TFT_BLACK);
+    drawSharkTile(rowX, cy, rowW, rowH, sel);
+    if (kFlockTools[i].icon)
+      tft.drawBitmap(rowX + 8, cy + (rowH - 16) / 2, kFlockTools[i].icon, 16, 16,
+                     sel ? TFT_BLACK : UI_ICON);
+    drawBrandRowLabel(rowX + 32, cy + 16, kFlockTools[i].name, sel ? TFT_BLACK : UI_TEXT);
+    tft.setTextDatum(MR_DATUM);
+    tft.setTextColor(sel ? TFT_BLACK : UI_DIM_TEXT);
+    tft.drawString(sel ? "OPEN" : kFlockTools[i].tag, rowX + rowW - 8, cy + rowH / 2);
+    tft.setTextDatum(TL_DATUM);
+  };
+
+  // What a touch point lands on: a list row (0..n-1), the header (kHeader),
+  // a nav bar key (kNav + slot 0..4) or nothing (kNone).
+  constexpr int kNone = -1, kHeader = -2, kNav = 100;
+  auto touchTarget = [&](int x, int y) -> int {
+    if (y >= touchNavContentBottomY()) {
+      int slot = x / (tft.width() / 5);
+      if (slot < 0) slot = 0;
+      if (slot > 4) slot = 4;
+      return kNav + slot;
+    }
+    if (y < rowY0 - 2) return kHeader;
+    for (int i = 0; i < listCount; i++) {
+      const int cy = rowY0 + i * rowPitch;
+      if (x >= rowX && x <= rowX + rowW && y >= cy && y <= cy + rowH) return i;
+    }
+    return kNone;
+  };
+
   int cursor = 0;
   bool redraw = true;
   feature_active = true;             // nav bar must work inside the list
   feature_exit_requested = false;
+  auto moveCursor = [&](int step) {
+    const int prev = cursor;
+    cursor = (cursor + step + listCount) % listCount;
+    drawRow(prev, false);            // repaint only the two rows that changed
+    drawRow(cursor, true);
+  };
+
   for (;;) {
     if (redraw) {
       redraw = false;
       setTouchButtonInputEnabled(true);
-      setTouchNavLabels("Home", "Next", "Open", "Prev", nullptr);
+      // Same order as the other menus: [Home] [Prev] [Open] [Next]. Issue #2.
+      setTouchNavLabels("Home", "Prev", "Open", "Next", nullptr);
       featureClearContent(TFT_BLACK);
       drawBrandGrid(34, touchNavContentBottomY());
       setStatusTitle("FLOCK");
@@ -5373,80 +5478,80 @@ static void runFlockTileApp() {
       tft.setTextDatum(TR_DATUM);
       tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
       tft.drawString(String(listCount) + " TOOLS", rowX + rowW, 24);
+      tft.setTextDatum(TL_DATUM);
       // One row per tool: real icon, bold label, a short tag on the right
       // (OPEN on the focused row).
-      for (int i = 0; i < listCount; i++) {
-        const int cy = rowY0 + i * rowPitch;
-        const bool sel = (i == cursor);
-        drawSharkTile(rowX, cy, rowW, rowH, sel);
-        if (kFlockTools[i].icon)
-          tft.drawBitmap(rowX + 8, cy + (rowH - 16) / 2, kFlockTools[i].icon, 16, 16,
-                         sel ? TFT_BLACK : UI_ICON);
-        drawBrandRowLabel(rowX + 32, cy + 16, kFlockTools[i].name, sel ? TFT_BLACK : UI_TEXT);
-        tft.setTextDatum(MR_DATUM);
-        tft.setTextColor(sel ? TFT_BLACK : UI_DIM_TEXT);
-        tft.drawString(sel ? "OPEN" : kFlockTools[i].tag, rowX + rowW - 8, cy + rowH / 2);
-        tft.setTextDatum(TL_DATUM);
-      }
+      for (int i = 0; i < listCount; i++) drawRow(i, i == cursor);
       setupTouchscreen();
       redrawTouchButtonBar();
     }
 
-    // SELECT opens the highlighted tool; it must not be consumed by the
-    // generic SELECT-as-exit helper before the launch check below.
-    if (feature_exit_requested || isButtonPressedEdge(BTN_LEFT)) {
-      int hx, hy;
-      while (readTouchXYDismiss(hx, hy)) delay(10);
-      delay(350);
+    // Physical keys (other boards / VM). The touch bar is NOT read here: the
+    // touch block below hit-tests it, so one tap has exactly one reader.
+    // (Several readers raced for the same tap: Home was often swallowed, or
+    // a light first sample landed on the Flock Settings row. Issue #1/#2.)
+    if (feature_exit_requested || isPhysicalButtonPressedEdge(BTN_LEFT)) {
       break;
     }
-    if (isButtonPressedEdge(BTN_UP)) {
-      cursor = (cursor + listCount - 1) % listCount;
-      redraw = true;
-      continue;
-    }
-    if (isButtonPressedEdge(BTN_DOWN)) {
-      cursor = (cursor + 1) % listCount;
-      redraw = true;
-      continue;
-    }
-    if (isButtonPressedEdge(BTN_SELECT)) {
+    if (isPhysicalButtonPressedEdge(BTN_UP)) { moveCursor(-1); continue; }
+    if (isPhysicalButtonPressedEdge(BTN_DOWN)) { moveCursor(+1); continue; }
+    if (isPhysicalButtonPressedEdge(BTN_SELECT)) {
       launchItem(cursor);
       feature_active = true;
       feature_exit_requested = false;
       redraw = true;
       continue;
     }
+
     int tx, ty;
     if (readTouchXY(tx, ty)) {
+      // The first sample of a press can be light and land a few pixels off;
+      // act only if a firmer second sample agrees (a very quick tap that is
+      // already gone keeps its first sample).
       delay(30);
-      if (ty < rowY0 - 2) {          // header / caption tap = home
-        delay(300);
-        break;
+      int target = touchTarget(tx, ty);
+      int t2x, t2y;
+      if (readTouchXY(t2x, t2y) && touchTarget(t2x, t2y) != target) {
+        target = kNone;
       }
-      for (int i = 0; i < listCount; i++) {
-        const int cy = rowY0 + i * rowPitch;
-        if (tx >= rowX && tx <= rowX + rowW && ty >= cy && ty <= cy + rowH) {
-          launchItem(i);
-          feature_active = true;
-          feature_exit_requested = false;
-          redraw = true;
-          break;
-        }
+      bool leave = false;
+      if (target == kHeader || target == kNav + 0) {        // Home
+        leave = true;
+      } else if (target == kNav + 1) {                      // Prev
+        moveCursor(-1);
+      } else if (target == kNav + 3) {                      // Next
+        moveCursor(+1);
+      } else if (target == kNav + 2 || (target >= 0 && target < listCount)) {
+        launchItem(target == kNav + 2 ? cursor : target);   // Open / row tap
+        if (target >= 0) cursor = target;
+        feature_active = true;
+        feature_exit_requested = false;
+        redraw = true;
       }
-      // swallow the tap
+      // swallow the rest of the tap
       while (readTouchXYDismiss(tx, ty)) delay(10);
-      delay(150);
+      if (leave) break;
+      delay(120);
     }
     delay(15);
   }
 
+  // Leave cleanly: drain the Home tap, then make the home screen repaint in
+  // full. displayMenu() only redraws changed tiles while menu_initialized is
+  // set, which left Flock rows showing under the home tiles. Issue #1/#2.
+  {
+    int hx, hy;
+    while (readTouchXYDismiss(hx, hy)) delay(10);
+    delay(250);
+  }
   setTouchButtonInputEnabled(false);
   setTouchNavLabels(nullptr, nullptr, nullptr, nullptr, nullptr);
   resetTouchNavHeldState();
   feature_active = false;
   feature_exit_requested = false;
   is_main_menu = false;
+  menu_initialized = false;
+  last_menu_index = -1;
   displayMenu();
   delay(200);
 }
@@ -5501,6 +5606,7 @@ void setup() {
   // Keep audio preferences independent of the deferred v1 SD mount.
   settingsLoadSound();
   settingsApplyBoardTouchDefaults();
+  settingsLoadTouchCal();  // calibration from NVS works without SD
   Serial.println("[boot] settings defaults (v1, SD deferred)");
 #endif
   applyThemeToPalette(settings().theme);

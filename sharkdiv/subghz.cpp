@@ -44,7 +44,7 @@ namespace {
   static bool subghz_sd_mounted = false;
   static bool subghzMountSD() {
     if (subghz_sd_mounted) {
-      if (SD.exists("/")) return true;
+      if (isSDCardAvailable()) return true;  // SD.exists("/") stays true on a dead mount
       subghz_sd_mounted = false;
     }
 
@@ -3759,7 +3759,7 @@ static void tuneTo(uint8_t idx) {
 }
 
 static bool jdMountSD() {
-  if (logMounted && SD.exists("/")) return true;
+  if (logMounted && isSDCardAvailable()) return true;
 
 #if defined(CC1101_CS)
   pinMode(CC1101_CS, OUTPUT);
