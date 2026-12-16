@@ -15,13 +15,7 @@ SPIClass touchscreenSPI = SPIClass(HSPI);
 #define XPT2046_IRQ 255
 #endif
 
-// Polled: no PENIRQ interrupt. The XPT2046 library attaches its pin
-// interrupt before it stores its object pointer, so an edge on the IRQ pin
-// during ts.begin() runs the ISR with a null pointer and the board
-// reboot-loops right after "[ble] init done" (seen on an ESP32-DIV V2 unit
-// with v1.7.37 too). Polling reads the same pressure value over SPI; the
-// library limits it to one read every 3 ms.
-XPT2046_Touchscreen ts(XPT2046_CS, 255);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
 bool feature_active = false;
 
 static bool s_touchInitialized = false;
@@ -77,18 +71,16 @@ static bool touchSampleOk(uint16_t zThresh, int16_t& rawX, int16_t& rawY) {
   return readSharedTouchSample(rawX, rawY, z, zThresh);
 #else
   ensureTouchSpiReady();
+#if defined(XPT2046_IRQ) && (XPT2046_IRQ < 255)
+  if (!ts.tirqTouched()) {
+    return false;
+  }
+#endif
   if (!ts.touched()) {
     return false;
   }
   TS_Point p = ts.getPoint();
   if (p.z < (int16_t)zThresh) {
-    return false;
-  }
-  // A controller that doesn't answer reads 4095 on every channel (MISO held
-  // high), which comes out as x/y on the 0 or 4095 rail with full pressure.
-  // A finger never gives exact rail values, so treat those as "no touch"
-  // instead of a press that never ends (stuck tap in the top-left corner).
-  if (p.x <= 0 || p.x >= 4095 || p.y <= 0 || p.y >= 4095) {
     return false;
   }
   rawX = p.x;
