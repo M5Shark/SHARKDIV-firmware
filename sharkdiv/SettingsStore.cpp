@@ -47,6 +47,47 @@ void settingsApplyBoardTouchDefaults() {
   s.touchYMax = TOUCH_Y_MAX;
 }
 
+// Rejects calibrations that would make touch unusable (or divide by zero in
+// map()): each axis must span a real part of the 12-bit raw range.
+static bool touchCalPlausible(uint16_t xMin, uint16_t xMax, uint16_t yMin, uint16_t yMax) {
+  const int sx = abs((int)xMax - (int)xMin);
+  const int sy = abs((int)yMax - (int)yMin);
+  return xMin <= 4095 && xMax <= 4095 && yMin <= 4095 && yMax <= 4095 &&
+         sx >= 1000 && sy >= 1000;
+}
+
+bool settingsSaveTouchCal() {
+  const auto& s = g_settings;
+  if (!touchCalPlausible(s.touchXMin, s.touchXMax, s.touchYMin, s.touchYMax)) return false;
+  Preferences prefs;
+  if (!prefs.begin("shark_touch", false)) return false;
+  bool ok = prefs.putString("board", TOUCH_PROFILE_ID) > 0;
+  ok = (prefs.putUShort("xMin", s.touchXMin) == 2) && ok;
+  ok = (prefs.putUShort("xMax", s.touchXMax) == 2) && ok;
+  ok = (prefs.putUShort("yMin", s.touchYMin) == 2) && ok;
+  ok = (prefs.putUShort("yMax", s.touchYMax) == 2) && ok;
+  prefs.end();
+  return ok;
+}
+
+bool settingsLoadTouchCal() {
+  Preferences prefs;
+  if (!prefs.begin("shark_touch", true)) return false;  // nothing saved yet
+  bool ok = false;
+  if (prefs.isKey("xMin") && prefs.getString("board", "") == TOUCH_PROFILE_ID) {
+    const uint16_t xMin = prefs.getUShort("xMin", 0), xMax = prefs.getUShort("xMax", 0);
+    const uint16_t yMin = prefs.getUShort("yMin", 0), yMax = prefs.getUShort("yMax", 0);
+    if (touchCalPlausible(xMin, xMax, yMin, yMax)) {
+      auto& s = g_settings;
+      s.touchXMin = xMin;  s.touchXMax = xMax;
+      s.touchYMin = yMin;  s.touchYMax = yMax;
+      ok = true;
+    }
+  }
+  prefs.end();
+  return ok;
+}
+
 static bool settingsTouchSavedForBoard(const StaticJsonDocument<512>& doc) {
   JsonObjectConst touch = doc["touch"];
   if (touch.isNull()) {
@@ -110,6 +151,7 @@ void settingsLoadSound() {
 
 bool settingsLoad() {
   settingsApplyBoardTouchDefaults();
+  const bool touchFromNvs = settingsLoadTouchCal();
   settingsLoadSound();
   // initSDCard() just tried (twice for a slow card); don't add a third boot try.
   if (!mountSD()) return false;
@@ -151,12 +193,18 @@ bool settingsLoad() {
     s.autoBleScan  = en;
   }
 
-  if (settingsTouchSavedForBoard(doc)) {
+  if (touchFromNvs) {
+    // The calibration in NVS is the newest one; keep it.
+  } else if (settingsTouchSavedForBoard(doc)) {
     JsonObjectConst touch = doc["touch"];
-    s.touchXMin = touch["xMin"] | s.touchXMin;
-    s.touchXMax = touch["xMax"] | s.touchXMax;
-    s.touchYMin = touch["yMin"] | s.touchYMin;
-    s.touchYMax = touch["yMax"] | s.touchYMax;
+    const uint16_t xMin = touch["xMin"] | s.touchXMin, xMax = touch["xMax"] | s.touchXMax;
+    const uint16_t yMin = touch["yMin"] | s.touchYMin, yMax = touch["yMax"] | s.touchYMax;
+    if (touchCalPlausible(xMin, xMax, yMin, yMax)) {
+      s.touchXMin = xMin;  s.touchXMax = xMax;
+      s.touchYMin = yMin;  s.touchYMax = yMax;
+    } else {
+      settingsApplyBoardTouchDefaults();
+    }
   } else {
     settingsApplyBoardTouchDefaults();
   }

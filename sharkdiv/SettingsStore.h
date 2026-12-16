@@ -43,5 +43,9 @@ void settingsApplyBoardTouchDefaults();
 // Sound is also stored in NVS, so mute survives without an SD card.
 bool settingsSetDetectionSound(bool enabled);
 void settingsLoadSound();
+// Touch calibration is also stored in NVS (tagged with the board id), so it
+// works without an SD card and a stale settings.json cannot undo it.
+bool settingsSaveTouchCal();
+bool settingsLoadTouchCal();
 bool settingsLoad();
 bool settingsSave();

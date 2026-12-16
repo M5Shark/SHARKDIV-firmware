@@ -3102,65 +3102,207 @@ void loop() {
 }  // namespace SdTest
 
 namespace TouchCalib {
-static int stepIdx = 0;
-static uint16_t xs[4], ys[4];
-static const int pts[4][2] = { {20,20}, {TFT_WIDTH-20,20}, {TFT_WIDTH-20,TFT_HEIGHT-20}, {20,TFT_HEIGHT-20} };
+// Four corner targets, each the median of several firm samples, then one
+// check tap in the centre before anything is saved. The old tool never saved
+// (ok was hard-wired to false, so it always said "Save FAILED") and took one
+// held press for several targets. Issues #9, #10.
+static constexpr int kInset = 20;              // targets sit 20 px from the edges
+static constexpr uint16_t kCalZ = 400;         // firm presses only
+static constexpr uint32_t kStepTimeoutMs = 20000;
+static constexpr int kCheckRadiusPx = 30;      // centre check must land this close
+static constexpr int kMinSpanRaw = 1200;       // a real panel spans ~3000 raw units
+static const int pts[4][2] = {
+  {kInset, kInset}, {TFT_WIDTH - 1 - kInset, kInset},
+  {TFT_WIDTH - 1 - kInset, TFT_HEIGHT - 1 - kInset}, {kInset, TFT_HEIGHT - 1 - kInset}};
 
-static void drawTarget(int x,int y){
+enum class Sample : uint8_t { Ok, Short, Timeout };
+
+static void drawCross(int x, int y) {
+  tft.drawCircle(x, y, 10, UI_ICON);
+  tft.drawLine(x - 14, y, x + 14, y, UI_ICON);
+  tft.drawLine(x, y - 14, x, y + 14, UI_ICON);
+}
+
+static void drawLines(const char* l1, const char* l2, int y, uint16_t color) {
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, UI_BG);
+  if (l1) tft.drawString(l1, TFT_WIDTH / 2, y, 2);
+  tft.setTextColor(UI_DIM_TEXT, UI_BG);
+  if (l2) tft.drawString(l2, TFT_WIDTH / 2, y + 20, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+static void drawTarget(int x, int y, const char* l1, const char* l2) {
   tft.fillScreen(UI_BG);
-  tft.drawCircle(x,y,10,UI_ICON);
-  tft.drawLine(x-14,y, x+14,y, UI_ICON);
-  tft.drawLine(x,y-14, x,y+14, UI_ICON);
-  tft.setCursor(70, 8);
-  tft.setTextColor(UI_TEXT, UI_BG);
-  tft.print("Touch the target");
+  drawCross(x, y);
+  // Text away from the cross: above the middle for corner targets, higher up
+  // for the centre check.
+  const bool centre = (y == TFT_HEIGHT / 2);
+  drawLines(l1, l2, centre ? TFT_HEIGHT / 2 - 70 : TFT_HEIGHT / 2 - 20, UI_TEXT);
 }
 
-void setup(){
-  stepIdx=0;
-  drawTarget(pts[0][0], pts[0][1]);
+static void waitRelease() {
+  const uint32_t t0 = millis();
+  while (isTouchDownDismiss() && millis() - t0 < 5000) delay(10);
+  delay(150);
 }
 
-void loop(){
-  //校准值与实际不对应，一旦操作错误需电脑删除配置文件，暂时放弃保存结果
-  // bool ok = settingsSave();
-  if (stepIdx>=4){
-    uint16_t xMin = min(xs[0], xs[3]);
-    uint16_t xMax = max(xs[1], xs[2]);
-    uint16_t yMin = min(ys[0], ys[1]);
-    uint16_t yMax = max(ys[2], ys[3]);
-    auto& s = settings();
-    // s.touchXMin = xMin; s.touchXMax = xMax;
-#if defined(BOARD_CYD)
-    s.touchYMin = yMin; s.touchYMax = yMax;
-#else
-    // s.touchYMin = yMax; s.touchYMax = yMin;
-#endif
+static int16_t median(int16_t* v, int n) {
+  std::sort(v, v + n);
+  return v[n / 2];
+}
 
+/** One firm press: median of up to 16 in-range samples (the XPT2046 can
+ *  return values above 4095 when a sample is corrupted; those are dropped). */
+static Sample samplePress(int16_t& rx, int16_t& ry) {
+  const uint32_t t0 = millis();
+  int16_t x = 0, y = 0;
+  while (!readTouchRawXY(x, y, kCalZ)) {
+    if (millis() - t0 > kStepTimeoutMs) return Sample::Timeout;
+    delay(5);
+  }
+  delay(20);  // skip the light first contact
+  int16_t xs[16], ys[16];
+  int n = 0;
+  const uint32_t s0 = millis();
+  while (n < 16 && millis() - s0 < 500) {
+    if (readTouchRawXY(x, y, kCalZ) && x >= 0 && x <= 4095 && y >= 0 && y <= 4095) {
+      xs[n] = x;
+      ys[n] = y;
+      n++;
+    }
+    delay(8);
+  }
+  if (n < 6) return Sample::Short;
+  rx = median(xs, n);
+  ry = median(ys, n);
+  return Sample::Ok;
+}
 
-    bool ok = false;
+static uint16_t clampRaw(float v) {
+  if (v < 0.0f) return 0;
+  if (v > 4095.0f) return 4095;
+  return (uint16_t)lroundf(v);
+}
 
-    tft.fillScreen(UI_BG);
-    tft.setTextColor(ok ? UI.ok : UI.warn, UI_BG);
-    tft.setCursor(70, 8);
-    tft.print(ok ? "Calibration Saved" : "Save FAILED");
+static void showResult(const char* l1, const char* l2, uint16_t color) {
+  tft.fillScreen(UI_BG);
+  drawLines(l1, l2, TFT_HEIGHT / 2 - 30, color);
+  const auto& s = settings();
+  char buf[48];
+  snprintf(buf, sizeof(buf), "X %u..%u  Y %u..%u", s.touchXMin, s.touchXMax, s.touchYMin, s.touchYMax);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(UI_DIM_TEXT, UI_BG);
+  tft.drawString(buf, TFT_WIDTH / 2, TFT_HEIGHT / 2 + 30, 1);
+  tft.drawString("Tap to finish", TFT_WIDTH / 2, TFT_HEIGHT - 30, 2);
+  tft.setTextDatum(TL_DATUM);
+  waitRelease();
+  const uint32_t t0 = millis();
+  while (!isTouchDownDismiss() && millis() - t0 < 6000) delay(20);
+  waitRelease();
+}
 
-    tft.setTextColor(UI_TEXT, UI_BG);
-    tft.setCursor(70,28);
-    tft.printf("X:[%u..%u] Y:[%u..%u]", xMin,xMax,yMin,yMax);
+void setup() {
+  // The tap that opened this tool must not count as the first target.
+  waitRelease();
+}
 
-    delay(1200);
+void loop() {
+  int16_t px[4], py[4];
+  for (int i = 0; i < 4; i++) {
+    char step[24];
+    snprintf(step, sizeof(step), "Point %d of 4", i + 1);
+    drawTarget(pts[i][0], pts[i][1], "Press and hold the +", step);
+    for (;;) {
+      const Sample r = samplePress(px[i], py[i]);
+      if (r == Sample::Ok) break;
+      if (r == Sample::Timeout) {
+        showResult("Timed out", "Old calibration kept", UI_WARN);
+        feature_exit_requested = true;
+        return;
+      }
+      drawTarget(pts[i][0], pts[i][1], "Hold a little longer", step);
+      waitRelease();
+    }
+    drawTarget(pts[i][0], pts[i][1], "OK - lift your finger", step);
+    waitRelease();
+  }
+
+  // Raw value at the inset targets, averaged per edge.
+  const float lx = (px[0] + px[3]) * 0.5f, rxr = (px[1] + px[2]) * 0.5f;
+  const float ty = (py[0] + py[1]) * 0.5f, by = (py[2] + py[3]) * 0.5f;
+  const float sx = rxr - lx, sy = by - ty;
+  const bool spanOk = fabsf(sx) >= kMinSpanRaw && fabsf(sy) >= kMinSpanRaw;
+  const bool pairsOk = abs(px[0] - px[3]) <= fabsf(sx) * 0.25f &&
+                       abs(px[1] - px[2]) <= fabsf(sx) * 0.25f &&
+                       abs(py[0] - py[1]) <= fabsf(sy) * 0.25f &&
+                       abs(py[2] - py[3]) <= fabsf(sy) * 0.25f;
+  if (!spanOk || !pairsOk) {
+    Serial.printf("[touchcal] rejected: x %d %d %d %d  y %d %d %d %d\n",
+                  px[0], px[1], px[2], px[3], py[0], py[1], py[2], py[3]);
+    showResult("Points did not line up", "Old calibration kept - try again", UI_WARN);
     feature_exit_requested = true;
     return;
   }
 
-  int16_t rx = 0, ry = 0;
-  if (readTouchRawXY(rx, ry)) {
-    xs[stepIdx] = (uint16_t)rx;
-    ys[stepIdx] = (uint16_t)ry;
-    stepIdx++;
-    if (stepIdx<4) drawTarget(pts[stepIdx][0], pts[stepIdx][1]);
+  // Extend the line through the targets to the screen edges.
+  const float perPxX = sx / (float)(TFT_WIDTH - 1 - 2 * kInset);
+  const float perPxY = sy / (float)(TFT_HEIGHT - 1 - 2 * kInset);
+  const uint16_t rawX0 = clampRaw(lx - kInset * perPxX);                     // screen x = 0
+  const uint16_t rawXW = clampRaw(lx + (TFT_WIDTH - 1 - kInset) * perPxX);   // screen x = W-1
+  const uint16_t rawY0 = clampRaw(ty - kInset * perPxY);                     // screen y = 0
+  const uint16_t rawYH = clampRaw(ty + (TFT_HEIGHT - 1 - kInset) * perPxY);  // screen y = H-1
+
+  auto& s = settings();
+  const AppSettings old = s;
+  // Match mapTouchToScreen() in Touchscreen.cpp.
+#if defined(BOARD_CYD)
+  s.touchXMin = rawX0;  s.touchXMax = rawXW;
+#else
+  s.touchXMin = rawXW;  s.touchXMax = rawX0;
+#endif
+  s.touchYMin = rawY0;  s.touchYMax = rawYH;
+
+  // Check tap in the centre with the new values before keeping them, so a
+  // bad calibration can never lock the touchscreen.
+  bool checked = false;
+  for (int attempt = 0; attempt < 2 && !checked; attempt++) {
+    drawTarget(TFT_WIDTH / 2, TFT_HEIGHT / 2, attempt ? "Missed - tap the + again" : "Check: tap the +",
+               "to keep the new calibration");
+    int16_t cx = 0, cy = 0;
+    if (samplePress(cx, cy) != Sample::Ok) {
+      waitRelease();
+      continue;
+    }
+    int mx = 0, my = 0;
+#if defined(BOARD_CYD)
+    mx = ::map(cx, s.touchXMin, s.touchXMax, 0, TFT_WIDTH - 1);
+    my = ::map(cy, s.touchYMin, s.touchYMax, 0, TFT_HEIGHT - 1);
+#else
+    mx = ::map(cx, s.touchXMin, s.touchXMax, TFT_WIDTH - 1, 0);
+    my = ::map(cy, s.touchYMax, s.touchYMin, TFT_HEIGHT - 1, 0);
+#endif
+    checked = abs(mx - TFT_WIDTH / 2) <= kCheckRadiusPx && abs(my - TFT_HEIGHT / 2) <= kCheckRadiusPx;
+    Serial.printf("[touchcal] check tap -> %d,%d (%s)\n", mx, my, checked ? "ok" : "miss");
+    waitRelease();
   }
-  delay(100);
+  if (!checked) {
+    s.touchXMin = old.touchXMin;  s.touchXMax = old.touchXMax;
+    s.touchYMin = old.touchYMin;  s.touchYMax = old.touchYMax;
+    showResult("Check tap missed", "Old calibration kept - try again", UI_WARN);
+    feature_exit_requested = true;
+    return;
+  }
+
+  tft.fillScreen(UI_BG);
+  drawLines("Saving...", nullptr, TFT_HEIGHT / 2 - 30, UI_TEXT);
+  const bool nvsOk = settingsSaveTouchCal();  // internal flash: works without SD
+  const bool sdOk = settingsSave();           // settings.json copy on SD
+  if (nvsOk || sdOk) {
+    showResult("Calibration saved", sdOk ? "Stored on device and SD" : "Stored on device (no SD copy)", UI.ok);
+  } else {
+    showResult("Could not save", "Works until restart", UI_WARN);
+  }
+  feature_exit_requested = true;
 }
-}
+}  // namespace TouchCalib

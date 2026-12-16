@@ -5606,6 +5606,7 @@ void setup() {
   // Keep audio preferences independent of the deferred v1 SD mount.
   settingsLoadSound();
   settingsApplyBoardTouchDefaults();
+  settingsLoadTouchCal();  // calibration from NVS works without SD
   Serial.println("[boot] settings defaults (v1, SD deferred)");
 #endif
   applyThemeToPalette(settings().theme);
