@@ -159,7 +159,7 @@ void mountain(vec2 w,float y,vec3 n,float mt,inout vec3 c,inout vec2 mg){
   float band=fbm(vec2(y*.42+a*3.,w.x*.012+w.y*.01));float r1=rk(p*.55),r2=rk(p*1.9+3.);float rw=smoothstep(.27,.43,sl+(r2-.5)*.10),sn=smoothstep(64.,80.,y+(a-.5)*26.+(b-.5)*7.+n.z*-7.)*smoothstep(.46,.26,sl+(r2-.5)*.12);vec3 tR=vec3(1.);if(rw>.01&&sn<.99){tR=wallT(p,n,.115,ROCK);tR*=mix(vec3(1.),wallT(p+40.,n,.023,ROCK),.75);}
   vec3 rock=mix(vec3(.30,.165,.095),vec3(.56,.36,.215),smoothstep(.25,.7,band));rock=mix(rock,vec3(.40,.365,.33),smoothstep(22.,62.,y+a*20.)*.85);rock=mix(rock,vec3(dot(rock,vec3(.34))),.35)*(.80+.30*r1)*mix(vec3(1.),tR,.95);rock*=.90+.17*smoothstep(-.3,.8,sin(y*2.1+a*16.+r2*2.2));
   vec3 scree=mix(vec3(.50,.37,.24),vec3(.40,.34,.28),smoothstep(20.,60.,y))*(.92+.14*b);bool gd=rw<.99&&sn<.99;if(gd)scree*=tx2(w,.22,GRAVEL);
-  vec3 gr=mix(vec3(.120,.215,.034),vec3(.255,.330,.066),smoothstep(.2,.8,vn(w*.035)*.6+vn(w*.12)*.4))*(.92+.16*b);float gm=smoothstep(.42,.28,sl+(b-.5)*.10)*smoothstep(.16,.36,fbm(w*.022+4.)+.25*smoothstep(4.,18.,y))*smoothstep(74.,61.,y+(a-.5)*22.);if(gd&&gm>.01)gr*=mix(vec3(1.),tx2(w,.30,GRASS),.62);
+  vec3 gr=mix(vec3(.120,.215,.034),vec3(.255,.330,.066),smoothstep(.2,.8,vn(w*.035)*.6+vn(w*.12)*.4))*(.92+.16*b);float gm=smoothstep(.42,.28,sl+(b-.5)*.10)*smoothstep(.16,.36,fbm(w*.022+4.)+.25*smoothstep(4.,18.,y))*smoothstep(74.,61.,y+(a-.5)*22.);if(gd&&gm>.01)gr*=mix(vec3(1.),tx2(w,.74,GRASS)*(.72+.56*fbm(w*.55)),.60);
   vec3 o=mix(scree,gr,gm);o=mix(o,rock,rw);
   o=mix(o,vec3(.84,.875,.94)*(sn>.01?mix(vec3(1.),tx2(w,.14,SNOW),.9):vec3(1.)),sn);
   c=mix(c,o,mt);float e=.35,k=(1.-sn*.85)*(.35+smoothstep(.1,.3,sl)*1.1)*mt;mg=vec2(rk(vec3(w.x+e,y,w.y)*1.3)-rk(p*1.3),rk(vec3(w.x,y,w.y+e)*1.3)-rk(p*1.3))/e*k*.55;}

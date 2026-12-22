@@ -3,7 +3,7 @@ import * as THREE from 'three';
 const NAMES = ['rock', 'snow', 'sand', 'asphalt', 'grass', 'gravel', 'plaster', 'concrete', 'bark'];
 const MEAN = [[.2169, .196, .1708], [.65, .7079, .8004], [.6085, .289, .0761], [.0831, .0826, .0813], [.085, .2726, .016], [.3325, .2475, .1829], [.7621, .682, .5818], [.4298, .4234, .4086], [.1645, .1042, .0704]]; // average linear colour of each
 const S = matchMedia('(pointer:coarse)').matches ? 512 : 1024;
-const img = n => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error(`could not load the ${n} texture`)); i.src = new URL(`./tex/${n}.webp`, import.meta.url).href; });
+const img = (n, k = 0) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => k < 3 ? setTimeout(() => img(n, k + 1).then(ok, no), 400 * (k + 1)) : no(new Error(`could not load the ${n} texture`)); i.src = new URL(`./tex/${n}.webp${k ? '?' + k : ''}`, import.meta.url).href; });
 export const tiles = new THREE.DataArrayTexture(new Uint8Array(S * S * 4 * NAMES.length), S, S, NAMES.length);
 Object.assign(tiles, { colorSpace: THREE.SRGBColorSpace, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: true, anisotropy: 4 });
 export const leaf = {};

@@ -30,3 +30,13 @@ Every sound here is a real recording from [Freesound](https://freesound.org), al
 | `ping.mp3` | bullets hitting metal | [S31-15 Shooting gallery; hitting metal targets.wav](https://freesound.org/people/craigsmith/sounds/675951/) | craigsmith |
 | `siren.mp3` | the zone starts closing | [Emergency Siren](https://freesound.org/people/onderwish/sounds/470504/) | onderwish |
 | `wrench.mp3` | buying and fitting parts | [ratchet socket wrench tool](https://freesound.org/people/AlaskaRobotics/sounds/551497/) | AlaskaRobotics |
+| `flame.mp3` | flamethrower | [Flamethrower_Weapon_Short_Medium_Bursts.wav](https://freesound.org/people/AslakHostaker/sounds/395038/) | AslakHostaker |
+| `zap.mp3` | laser | [ELECTRIC_ZAP_001.wav](https://freesound.org/people/JoelAudio/sounds/136542/) | JoelAudio |
+| `truck.mp3` | the boss truck arrives | [Industrial Air Horn](https://freesound.org/people/mcpable/sounds/131930/) | mcpable |
+| `clang.mp3` | parts falling off a car | [Debris Falling on Tank 1.wav](https://freesound.org/people/Richard27/sounds/530209/) | Richard27 |
+| `whoosh.mp3` | slow motion on the last wreck | [Whoosh Deep Heavy](https://freesound.org/people/Qvantor/sounds/877977/) | Qvantor |
+| `plane.mp3` | the cargo plane with the air drop | [Airplane Flyby](https://freesound.org/people/oscaraudiogeek/sounds/431206/) | oscaraudiogeek |
+| `slide.mp3` | rocks breaking loose on a mountain | [Rockslide_1.wav](https://freesound.org/people/NinjaSharkStudios/sounds/608957/) | NinjaSharkStudios |
+| `thud.mp3` | a boulder landing | [Concrete SMASH](https://freesound.org/people/magnuswaker/sounds/522098/) | magnuswaker |
+| `stone.mp3` | small stones | [Stone dropping to ground_northern87](https://freesound.org/people/northern87/sounds/369981/) | northern87 |
+| `scrape.mp3` | cars rubbing along each other | [Metallic Scrape 2 (sharp, slight clipping)](https://freesound.org/people/magnuswaker/sounds/641048/) | magnuswaker |
