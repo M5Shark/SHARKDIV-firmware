@@ -1071,10 +1071,12 @@ void sdReleaseBus() {
   if (bus.bus() == nullptr) {
     return;
   }
+  // Take the bus first: another task may be in the middle of an SD transfer,
+  // and raising its chip-select would break it.
+  bus.beginTransaction(SPISettings(kSdRadioHz, MSBFIRST, SPI_MODE0));
 #if defined(SD_CS)
   sdRaiseCsPin(SD_CS);
 #endif
-  bus.beginTransaction(SPISettings(kSdRadioHz, MSBFIRST, SPI_MODE0));
   bus.transfer(0xFF);
   bus.endTransaction();
 }
@@ -1216,10 +1218,15 @@ static bool sdSlotAnswers() {
   uint8_t tryPins[3];
   const int nTry = sdChipSelectOrder(tryPins);
   for (int i = 0; i < nTry; i++) {
-    const uint8_t r1 = sdProbeCmd0(tryPins[i]);
-    Serial.printf("[sd] CMD0 on CS %u -> 0x%02X\n", (unsigned)tryPins[i], (unsigned)r1);
-    if (r1 != 0xFF && (r1 & 0x80) == 0) {
-      return true;
+    // A reset card always answers 0x01 (idle). 0x00 is a data line held low by
+    // something else, not a card: never tell the user to format for that.
+    for (int attempt = 0; attempt < 3; attempt++) {
+      const uint8_t r1 = sdProbeCmd0(tryPins[i]);
+      Serial.printf("[sd] CMD0 on CS %u -> 0x%02X\n", (unsigned)tryPins[i], (unsigned)r1);
+      if (r1 == 0x01) {
+        return true;
+      }
+      delay(2);
     }
   }
   return false;
@@ -2952,7 +2959,7 @@ static bool writeReadTest() {
 
 static void drawChrome() {
   setTouchButtonInputEnabled(true);
-  setTouchNavLabels("Retry", "-", "Exit", "-", "Test");
+  setTouchNavLabels("Retry", nullptr, "Exit", nullptr, "Test");
   if (featureHasTouchNavBar()) {
     featureClearContent(TFT_BLACK);
   } else {
@@ -2980,22 +2987,22 @@ static void drawBusy(const char* text) {
   tft.drawString(text, 8, kTop + 8, 2);
 }
 
-/** Draws text in font, wrapping once at a space; returns the next y. */
+/** Draws text in font, wrapping at spaces; returns the next y. */
 static int drawWrapped(const char* text, int x, int y, uint8_t font, int lineH) {
   const int maxW = tft.width() - x - 6;
-  String first = text, second = "";
-  if (tft.textWidth(first, font) > maxW) {
-    int cut = first.length();
-    while (cut > 0 && (first[cut - 1] != ' ' || tft.textWidth(first.substring(0, cut - 1), font) > maxW)) --cut;
-    if (cut > 0) {
-      second = first.substring(cut);
-      first = first.substring(0, cut - 1);
+  String rest = text;
+  while (rest.length()) {
+    String line = rest;
+    rest = "";
+    if (tft.textWidth(line, font) > maxW) {
+      int cut = line.length();
+      while (cut > 0 && (line[cut - 1] != ' ' || tft.textWidth(line.substring(0, cut - 1), font) > maxW)) --cut;
+      if (cut > 1) {
+        rest = line.substring(cut);
+        line = line.substring(0, cut - 1);
+      }
     }
-  }
-  tft.drawString(first, x, y, font);
-  y += lineH;
-  if (second.length()) {
-    tft.drawString(second, x, y, font);
+    tft.drawString(line, x, y, font);
     y += lineH;
   }
   return y;
@@ -3070,7 +3077,7 @@ static void runTest(bool freshMount) {
   drawBusy("Write/read test...");
   s_report.rwOk = writeReadTest();
   snprintf(s_report.hint, sizeof(s_report.hint), "%s",
-           s_report.rwOk ? "Card works. LEFT = fresh mount, RIGHT = test again."
+           s_report.rwOk ? "Card works. Retry = fresh mount, Test = test again."
                          : "Card mounts but the file test failed. Try another card or reformat FAT32.");
   drawReport();
 }

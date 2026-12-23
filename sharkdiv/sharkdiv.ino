@@ -5523,7 +5523,8 @@ static void runFlockTileApp() {
         moveCursor(+1);
       } else if (target == kNav + 2 || (target >= 0 && target < listCount)) {
         launchItem(target == kNav + 2 ? cursor : target);   // Open / row tap
-        if (target >= 0) cursor = target;
+        // Nav keys are kNav + slot: only a row tap may move the cursor.
+        if (target < listCount) cursor = target;
         feature_active = true;
         feature_exit_requested = false;
         redraw = true;

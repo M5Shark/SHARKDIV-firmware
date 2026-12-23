@@ -439,8 +439,8 @@ static void drawLog() {
 static constexpr int kSettCount = 6;
 static void drawSett() {
   static const char* const names[kSettCount] = {
-    "channel-hop probes", "BLE scan", "GPS", "sound", "wardrive autolog",
-    "iOS app link (BLE)" };
+    "Channel hop", "BLE scan", "GPS", "Sound", "Autolog",
+    "iOS app link" };
   tft.fillRect(0, kContentTop, tft.width(), contentBottom() - kContentTop, TFT_BLACK);
   for (int i = 0; i < kSettCount; i++) {
     const int y = 46 + i * 28;
@@ -648,8 +648,11 @@ void appLoop() {
         if (s_cursor > 0) s_cursor--;
         paint();
       } else if (s_screen == S_LOG) {
-        flock_log::exportDeFlock();
-        showNotification("EXPORT", "deflock.csv written to SD");
+        const bool exported = flock_log::exportDeFlock();
+        showNotification(exported ? "EXPORT" : "EXPORT FAILED",
+                         exported ? "deflock.csv written to SD"
+                         : flock_log::lastError()[0] ? flock_log::lastError()
+                                                     : "SD card not available");
         paint();
       }
     } else if (isTouchNavButtonPressedEdge(BTN_UP)) {       // Next
