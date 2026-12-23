@@ -203,8 +203,15 @@ static uint8_t  s_idx = 0;
 static uint32_t s_lastRotate = 0;
 static uint32_t s_lastPaint = 0;
 
+// The Start/Stop key is a visible nav-bar button (it used to be a hidden UP
+// slot while the screen said "UP to start"). Issue #6.
+static void rotatorNavLabels() {
+  setTouchNavLabels(nullptr, nullptr, "Exit", s_running ? "Stop" : "Start", nullptr);
+  redrawTouchButtonBar();
+}
+
 static void status(const char* l1, const char* l2, const char* l3, uint16_t col) {
-  tft.fillRect(0, 46, tft.width(), 220, TFT_BLACK);
+  tft.fillRect(0, 46, tft.width(), touchNavContentBottomY() - 46, TFT_BLACK);
   tft.setTextDatum(MC_DATUM);
   if (l1 && l1[0]) { tft.setTextColor(col, TFT_BLACK);      tft.drawString(l1, tft.width() / 2, 110, 4); }
   if (l2 && l2[0]) { tft.setTextColor(UI_TEXT, TFT_BLACK);  tft.drawString(l2, tft.width() / 2, 160, 2); }
@@ -216,16 +223,12 @@ void rotatorSetup() {
   pauseBackgroundRadioTasks();
   toolChrome("SSID ROTATOR");
 
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("UP = start/stop", tft.width() / 2, 306, 1);
-  tft.setTextDatum(TL_DATUM);
-
   s_running = false;
   s_idx = 0;
   s_lastRotate = 0;
   s_lastPaint = 0;
-  status("READY", kNames[0], "UP to start rotating", GRAY);
+  rotatorNavLabels();
+  status("READY", kNames[0], "Tap Start to begin", GRAY);
 }
 
 void rotatorLoop() {
@@ -234,8 +237,7 @@ void rotatorLoop() {
     return;
   }
 
-  if (isButtonPressed(BTN_UP) || isTouchNavButtonPressedEdge(BTN_UP)) {
-    delay(300);  // level-shift debounce
+  if (isButtonPressedEdge(BTN_UP)) {
     if (!s_running) {
       s_idx = 0;
       takeOverWifiRadio();
@@ -252,8 +254,9 @@ void rotatorLoop() {
     } else {
       WiFi.softAPdisconnect(true);
       s_running = false;
-      status("STOPPED", kNames[s_idx], "", UI_WARN);
+      status("STOPPED", kNames[s_idx], "Tap Start to run again", UI_WARN);
     }
+    rotatorNavLabels();
   }
 
   if (s_running && millis() - s_lastRotate > 5000) {
@@ -264,6 +267,7 @@ void rotatorLoop() {
     if (!WiFi.softAP(kNames[s_idx], nullptr, 6)) {
       s_running = false;
       status("AP FAILED", kNames[s_idx], "", UI_WARN);
+      rotatorNavLabels();
     }
   }
 
@@ -405,7 +409,7 @@ static void paintHud() {
   tft.drawString(line, 8, 78, 2);
 
   tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("UP = cycle family", 8, 100, 1);
+  tft.drawString("Tap Family for the next type", 8, 100, 1);
 }
 
 void bleSpamSetup() {
@@ -414,10 +418,14 @@ void bleSpamSetup() {
     return;
   }
   toolChrome("BLE SPAM");
+  // Visible key for the family switch (was a hidden UP slot).
+  setTouchNavLabels(nullptr, nullptr, "Exit", "Family", nullptr);
+  redrawTouchButtonBar();
 
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("research use only - own devices", tft.width() / 2, 306, 1);
+  // Above the nav bar (y 306 was drawn on top of the buttons).
+  tft.drawString("research use only - own devices", tft.width() / 2, touchNavContentBottomY() - 10, 1);
   tft.setTextDatum(TL_DATUM);
 
   esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P9);
@@ -442,12 +450,10 @@ void bleSpamLoop() {
   }
 
   const unsigned long now = millis();
-  if ((isButtonPressed(BTN_UP) || isTouchNavButtonPressedEdge(BTN_UP)) &&
-      now - s_lastBtn > 400) {
+  if (isButtonPressedEdge(BTN_UP) && now - s_lastBtn > 250) {
     s_lastBtn = now;
     s_family = (s_family + 1) % 4;
     paintHud();
-    delay(250);
   }
 
   fireBurst();

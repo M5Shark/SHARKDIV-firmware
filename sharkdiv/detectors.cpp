@@ -18,6 +18,10 @@
 #include <cstdio>
 #include "shared.h"
 
+// More-menu redraw state, owned by sharkdiv.ino. See the end of runLauncher().
+extern bool other_menu_grid_initialized;
+extern int last_other_menu_index;
+
 namespace Detectors {
 
 // ── signatures ──────────────────────────────────────────────────────
@@ -29,7 +33,18 @@ struct Sig {
   uint16_t bleCompany[2];      // manufacturer company IDs (0 = end)
   const char* wifiSsids[3];    // SSID substrings
   const char* wifiOuis[4];     // BSSID OUI prefixes "xx:xx:xx"
+  const NimBLEUUID* bleUuid128; // advertised 128-bit service UUID (nullptr = none)
+  bool genericUuid;            // shared UUID: a different advertised name rules it out
 };
+
+// Scans stay passive (no scan requests are sent), so only the primary
+// advertisement is received, never the scan response. Meshtastic and MeshCore
+// keep their names in the scan response; their service UUIDs are in the
+// primary advertisement.
+static const NimBLEUUID kMeshtasticService(0x6ba1b218, 0x15a8, 0x461f,
+                                           0x9fa85dcae273eafdULL);
+static const NimBLEUUID kNordicUartService(0x6e400001, 0xb5a3, 0xf393,
+                                           0xe0a9e50e24dcca9eULL);
 
 // per-detector icon + short chip label for the launcher
 static const unsigned char* const kSigIcons[] = {
@@ -53,32 +68,41 @@ static const char* const kSigChips[] = {
 };
 
 static const Sig kSigs[] = {
+  // Flipper advertises its name and service 0x3080 | body colour (0x3081
+  // black, 0x3082 white, 0x3083 transparent). The name can be changed; the
+  // service still matches.
   { "Flipper Zero", "multitool",
-    {"Flipper", nullptr}, {}, {}, {}, {} },
+    {"Flipper", nullptr}, {0x3082, 0x3081, 0x3083, 0x3080}, {}, {}, {}, nullptr, false },
+  // Name ("Meshtastic_xxxx" or "<short name>_xxxx") is in the scan response.
+  // Meshtastic sends no manufacturer data: Nordic's 0x0059 only matched
+  // unrelated nRF devices.
   { "Meshtastic", "mesh node",
-    {"Meshtastic", "meshtastic", nullptr}, {}, {0x0059}, {}, {} },
+    {"Meshtastic", "meshtastic", nullptr}, {}, {}, {}, {}, &kMeshtasticService, false },
+  // MeshCore companions advertise the Nordic UART service; "MeshCore-<name>"
+  // is in the scan response. Many products use that service, so a device
+  // that advertises another name is not a candidate.
   { "MeshCore", "mesh node",
-    {"MeshCore", "meshcore", nullptr}, {}, {}, {}, {} },
+    {"MeshCore", "meshcore", nullptr}, {}, {}, {}, {}, &kNordicUartService, true },
   { "Tile Tracker", "tracker",
-    {}, {0xFEED}, {}, {}, {} },
+    {}, {0xFEED}, {}, {}, {}, nullptr, false },
   { "Samsung SmartTag", "tracker",
-    {}, {}, {0x0075}, {}, {} },
+    {}, {}, {0x0075}, {}, {}, nullptr, false },
   { "RayBan Meta", "smart glasses",
-    {"Ray-Ban", "RayBan", "Stories", nullptr}, {}, {}, {}, {} },
+    {"Ray-Ban", "RayBan", "Stories", nullptr}, {}, {}, {}, {}, nullptr, false },
   { "iBeacon", "location beacon",
-    {}, {}, {0x004C}, {}, {} },   // + adv type 0x02 checked at runtime
+    {}, {}, {0x004C}, {}, {}, nullptr, false },   // + adv type 0x02 checked at runtime
   { "Pineapple", "rogue AP",
-    {}, {}, {}, {"Pineapple", "pineapple", nullptr}, {} },
+    {}, {}, {}, {"Pineapple", "pineapple", nullptr}, {}, nullptr, false },
   { "Pwnagotchi", "wifi agent",
-    {}, {}, {}, {"pwnagotchi", "Pwnagotchi", nullptr}, {} },
+    {}, {}, {}, {"pwnagotchi", "Pwnagotchi", nullptr}, {}, nullptr, false },
   { "WiFi Cameras", "camera",
-    {}, {}, {}, {}, {} },          // Built-in Flock + optional custom camera OUIs.
+    {}, {}, {}, {}, {}, nullptr, false },          // Built-in Flock + optional custom camera OUIs.
   { "LE Gear", "law enforcement",
-    {}, {}, {}, {}, {} },          // OUI list from SD (gear-ouis.txt)
+    {}, {}, {}, {}, {}, nullptr, false },          // OUI list from SD (gear-ouis.txt)
   { "Drone RemoteID", "drone",
-    {}, {}, {}, {}, {} },       // Dedicated validated Remote ID receiver below.
+    {}, {}, {}, {}, {}, nullptr, false },       // Dedicated validated Remote ID receiver below.
   { "Device Scout", "device",
-    {nullptr}, {}, {}, {}, {} },   // ranks ALL BLE devices by persistence
+    {nullptr}, {}, {}, {}, {}, nullptr, false },   // ranks ALL BLE devices by persistence
 };
 static constexpr int kSigCount = sizeof(kSigs) / sizeof(kSigs[0]);
 
@@ -140,7 +164,8 @@ static uint8_t bleMatch(const Sig& s, BLEAdvertisedDevice* device) {
     return FlockSignatures::bleAdvertisementEvidence(device->getPayload(),
                                                     device->getPayloadLength());
   uint8_t evidence = 0;
-  if (device->haveName()) {
+  const bool named = device->haveName();
+  if (named) {
     const std::string name = device->getName();
     for (int i = 0; i < 4 && s.bleNames[i]; ++i)
       if (*s.bleNames[i] && name.find(s.bleNames[i]) != std::string::npos)
@@ -151,6 +176,13 @@ static uint8_t bleMatch(const Sig& s, BLEAdvertisedDevice* device) {
     if (device->isAdvertisingService(uuid)) evidence |= DetectorSupport::Service;
     for (uint8_t n = 0; n < device->getServiceDataCount(); ++n)
       if (device->getServiceDataUUID(n) == uuid) evidence |= DetectorSupport::Service;
+  }
+  if (s.bleUuid128) {
+    bool advertised = device->isAdvertisingService(*s.bleUuid128);
+    for (uint8_t n = 0; !advertised && n < device->getServiceDataCount(); ++n)
+      advertised = device->getServiceDataUUID(n) == *s.bleUuid128;
+    if (advertised && (!s.genericUuid || !named || (evidence & DetectorSupport::Name)))
+      evidence |= DetectorSupport::Service;
   }
   for (uint8_t n = 0; n < device->getManufacturerDataCount(); ++n) {
     const std::string data = device->getManufacturerData(n);
@@ -672,7 +704,7 @@ static void runDetector(int sigIdx, bool inspector = false) {
   const bool wantWifi = cameraMode(signature) ||
       (gearMode(signature) && s_gearOuis.count > 0) || signature.wifiSsids[0];
   const bool wantBle = cameraMode(signature) || signature.bleNames[0] ||
-      signature.bleUuid16[0] || signature.bleCompany[0] || inspector ||
+      signature.bleUuid16[0] || signature.bleCompany[0] || signature.bleUuid128 || inspector ||
       !strcmp(signature.detName, "Device Scout");
   bool wifiOk = wantWifi && startDetectorWifi();
   struct BleStart { BLEScan* scan; bool configured; bool started; } ble = {nullptr, false, false};
@@ -765,6 +797,13 @@ void runLauncher() {
   const int bottom = touchNavContentBottomY() > 0 ? touchNavContentBottomY()
                                                  : tft.height() - 60;
   const int rows = max(1, (bottom - top - 18) / rowHeight);
+  {
+    // A slow tap on the More > Detectors tile can still be down here. That
+    // tile lies over list rows 1-2 and would open a detector by itself.
+    int x, y;
+    const uint32_t start = millis();
+    while (readTouchXYDismiss(x, y) && millis() - start < 1500) delay(10);
+  }
   while (!feature_exit_requested) {
     const int first = (cursor / rows) * rows;
     if (redraw) {
@@ -825,6 +864,13 @@ void runLauncher() {
   feature_active = false;
   feature_exit_requested = false;
   is_main_menu = false;
+  // Issue #3: the caller repaints More with displaySubmenu(), which draws only
+  // changed tiles while the grid is marked initialized. The Detectors tile is
+  // still the selected one, so nothing was drawn: the Detectors list and its
+  // nav bar stayed on screen but were dead (touch bar off, invisible More
+  // tiles under the list). Force a full repaint of the More grid.
+  other_menu_grid_initialized = false;
+  last_other_menu_index = -1;
 }
 
 } // namespace Detectors

@@ -24,8 +24,10 @@ static bool fail(const char* message) {
 void begin() {
   // Launcher tools share the same boot session; opening Log must not erase it.
   s_ok = false; s_err[0] = 0;
-  sdSpiInit();
-  if (!sdMountChipSelect(SD_CS)) { fail("SD unavailable; history is in RAM"); return; }
+  // Shared helper: keeps the mount state in one place (a direct SD.begin here
+  // used to be invisible to it, so the next SD check unmounted Flock's files).
+  sdRetryMount();
+  if (!isSDCardAvailable()) { fail("SD unavailable; history is in RAM"); return; }
   if (!SD.exists("/flock") && !SD.mkdir("/flock")) { fail("Cannot create /flock"); return; }
   s_ok = true;
 }

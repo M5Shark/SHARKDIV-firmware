@@ -38,9 +38,13 @@ Use a desktop browser with Web Serial. The main installer retains the board's
 backlight power fix. ESP Web Tools 10.1.1 provides an alternate installer and
 serial console.
 
-The flasher and `docs/manifest.json` still serve the existing **v1.7.29** stable
-binary. This source branch is **v1.7.34-fullscreen**; build it locally until a tested
-release is published.
+The flasher and `docs/manifest.json` serve **v1.7.38**, the same files as the
+[latest release](https://github.com/M5Shark/SHARKDIV-firmware/releases/latest).
+See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+microSD cards must be formatted **FAT32** (MBR). Cards of 64 GB and up usually
+come as exFAT, which the device can't read: reformat them first, then check
+with **Tools → SD Test**.
 
 ## Building
 

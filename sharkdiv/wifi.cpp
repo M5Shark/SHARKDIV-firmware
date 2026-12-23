@@ -164,7 +164,7 @@ static QueueHandle_t pcapWriteQ = nullptr;
 
 static bool pcapMountSD() {
   if (pcapMounted) {
-    if (SD.cardType() != CARD_NONE) return true;
+    if (isSDCardAvailable()) return true;  // real I/O check, not the saved card type
     pcapMounted = false;
   }
   pcapMounted = isSDCardAvailable();
@@ -985,7 +985,7 @@ static void spamDrawIdleHint() {
   tft.setTextSize(1);
   tft.setTextColor(UI_WARN, TFT_BLACK);
   tft.setCursor(2, 30 + y_offset);
-  tft.print("[!] Press [UP] to start");
+  tft.print("[!] Tap Start to begin");
 }
 
 static void spamUpdateNavLabels() {
@@ -1194,7 +1194,12 @@ void beaconSpam() {
     if (spamYFits(50 + y_offset, 10)) {
       tft.setTextColor(UI_TEXT, TFT_BLACK);
       tft.setCursor(2, 50 + y_offset);
-      tft.print("[!!] Press [Select] to exit");
+      tft.print("[!!] Tap Stop to end the flood");
+    }
+    // Only one key works during the flood: show just that one. Issue #5.
+    if (featureHasTouchNavBar()) {
+      setTouchNavLabels(nullptr, nullptr, "Stop", nullptr, nullptr);
+      redrawTouchButtonBar();
     }
     maintainTouchNavBar();
 
@@ -1455,20 +1460,20 @@ void beaconSpamLoop() {
   updateStatusBar();
   spamRedrawChrome();
 
-  btnLeftPress = isButtonPressed(BTN_LEFT);
-  btnRightPress = isButtonPressed(BTN_RIGHT);
-  btnSelectPress = isButtonPressed(BTN_UP);
-  btnDownPress = isButtonPressed(BTN_DOWN);
+  // Edge reads: one tap = one step. The level read plus the touch bar's
+  // 300 ms tap latch counted most taps twice (Ch+/Ch- jumped by 2). Issue #5.
+  btnLeftPress = isButtonPressedEdge(BTN_LEFT);
+  btnRightPress = isButtonPressedEdge(BTN_RIGHT);
+  btnSelectPress = isButtonPressedEdge(BTN_UP);
+  btnDownPress = isButtonPressedEdge(BTN_DOWN);
 
   delay(10);
 
   if (btnLeftPress) {
     handleLeftButton();
-    delay(200);
   }
   if (btnRightPress) {
     handleRightButton();
-    delay(200);
   }
   if (btnDownPress) {
     // Random flood mode (same as toolbar nuke).
@@ -1490,7 +1495,6 @@ void beaconSpamLoop() {
   if (btnSelectPress) {
     const bool wasRunning = spam;
     handleSelectButton();
-    delay(200);
     if (!wasRunning && spam) {
       spamClearBody();
       output();
@@ -2492,28 +2496,33 @@ void handleButton() {
   bool updated = false;
   int oldPage = current_page;
 
-  if (isButtonPressed(BTN_UP)) {
+  // Edge reads: one tap = one step. The old level reads plus the touch bar's
+  // 300 ms tap latch moved two rows per tap, so every other network could
+  // not be selected. Issue #4. (Touch slot DOWN is labelled "Next", UP "Prev".)
+  const bool upEdge = isButtonPressedEdge(BTN_UP);
+  const bool downEdge = isButtonPressedEdge(BTN_DOWN);
+  const bool rightEdge = isButtonPressedEdge(BTN_RIGHT);
+  const bool leftEdge = isButtonPressedEdge(BTN_LEFT);
+
+  if (upEdge) {
     if (!isDetailView && currentIndex > 0) {
       currentIndex--;
-      delay(200);
       current_page = currentIndex / max(1, wifiNetworksPerPage());
       updated = true;
     }
     lastButtonPress = currentMillis;
   }
 
-  if (isButtonPressed(BTN_DOWN)) {
+  if (downEdge) {
     if (!isDetailView && currentIndex < WiFi.scanComplete() - 1) {
       currentIndex++;
-      delay(200);
       current_page = currentIndex / max(1, wifiNetworksPerPage());
       updated = true;
     }
     lastButtonPress = currentMillis;
   }
 
-  if (isButtonPressed(BTN_RIGHT)) {
-    delay(200);
+  if (rightEdge) {
     if (!isScanning) {
       isDetailView = !isDetailView;
       updated = true;
@@ -2521,8 +2530,7 @@ void handleButton() {
     lastButtonPress = currentMillis;
   }
 
-  if (isButtonPressed(BTN_LEFT)) {
-    delay(200);
+  if (leftEdge) {
     if (isDetailView) {
       isDetailView = false;
     } else if (!isScanning) {
@@ -2962,7 +2970,7 @@ static bool cp_sd_mounted = false;
 
 static bool cpMountSD() {
   if (cp_sd_mounted) {
-    if (SD.cardType() != CARD_NONE) return true;
+    if (isSDCardAvailable()) return true;  // real I/O check, not the saved card type
     cp_sd_mounted = false;
   }
   cp_sd_mounted = isSDCardAvailable();

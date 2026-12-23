@@ -82,9 +82,26 @@ static uint16_t confColor(const char* c) {
   return UI_DIM_TEXT;
 }
 
+// Touch bar labels for the current screen. Every visible key does what it
+// says and hidden slots do nothing. (The "<Tab"/"Tab>" labels were left over
+// from the tabbed design while the keys had other jobs. Issue #1.3.)
+// Prev sits left of Next, as in the Flock launcher. Issue #2.
+static int s_labeledScreen = -1;
+static void navLabels() {
+  switch (s_screen) {
+    case S_DASH:  setTouchNavLabels("Rescan", "Prev", "Exit", "Next", "Locate"); break;
+    case S_METER: setTouchNavLabels("Back", nullptr, "Exit", nullptr, nullptr); break;
+    case S_SETT:  setTouchNavLabels(nullptr, "Prev", "Exit", "Next", "Toggle"); break;
+    case S_LOG:   setTouchNavLabels(nullptr, "Export", "Exit", nullptr, nullptr); break;
+    default:      setTouchNavLabels(nullptr, nullptr, "Exit", nullptr, nullptr); break;
+  }
+  s_labeledScreen = (int)s_screen;
+  redrawTouchButtonBar();
+}
+
 static void chrome() {
   setTouchButtonInputEnabled(true);
-  setTouchNavLabels("<Tab", nullptr, "Exit", nullptr, "Tab>");
+  navLabels();
   featureClearContent(TFT_BLACK);
   setStatusTitle("FLOCK");
   drawStatusBar(readBatteryVoltage(), true);
@@ -399,7 +416,7 @@ static void drawLog() {
   tft.setTextColor(UI_ICON, TFT_BLACK);
   tft.drawString("session detections: " + String(n), 8, 48, 1);
   tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("DOWN = export DeFlock csv to SD", 8, 62, 1);
+  tft.drawString("Export = DeFlock csv to SD", 8, 62, 1);
   // newest first
   const int rows = 6, top = 78;
   for (int k = 0; k < n && k < rows; k++) {
@@ -419,12 +436,13 @@ static void drawLog() {
   }
 }
 
+static constexpr int kSettCount = 6;
 static void drawSett() {
-  static const char* const names[6] = {
-    "channel-hop probes", "BLE scan", "GPS", "sound", "wardrive autolog",
-    "iOS app link (BLE)" };
+  static const char* const names[kSettCount] = {
+    "Channel hop", "BLE scan", "GPS", "Sound", "Autolog",
+    "iOS app link" };
   tft.fillRect(0, kContentTop, tft.width(), contentBottom() - kContentTop, TFT_BLACK);
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < kSettCount; i++) {
     const int y = 46 + i * 28;
     const bool sel = (i == s_cursor);
     panel(8, y, tft.width() - 16, 26, sel);
@@ -436,13 +454,16 @@ static void drawSett() {
     tft.fillRoundRect(px, py, 50, 16, 4, on ? 0x03E0 : UI_LINE);
     tft.drawRoundRect(px, py, 50, 16, 4, on ? 0x07E0 : UI_LABLE);
     tft.fillRect(px + (on ? 28 : 4), py + 2, 18, 12, on ? 0x07E0 : UI_LABLE);
+    // Text sits on the free side of the knob, on the pill's own colour (it
+    // was drawn over the OFF knob with a black box behind it).
     tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(on ? 0x0010 : UI_DIM_TEXT, TFT_BLACK);
-    tft.drawString(on ? "ON" : "OFF", px + 14, py + 8, 1);
+    tft.setTextColor(on ? TFT_WHITE : UI_TEXT, on ? 0x03E0 : UI_LINE);
+    tft.drawString(on ? "ON" : "OFF", on ? px + 15 : px + 36, py + 8, 1);
     tft.setTextDatum(TL_DATUM);
   }
   tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("UP toggles - extra OUIs: /flock/ouis.txt", 8, 212, 1);
+  tft.drawString("Toggle = switch - extra OUIs: /flock/ouis.txt", 8,
+                 46 + kSettCount * 28 + 4, 1);
 }
 
 // ── the one dashboard: verdict banner, live proof-of-life line, list ──
@@ -506,19 +527,20 @@ static void drawDashboard() {
     tft.setTextDatum(TL_DATUM);
   }
   tft.setTextColor(UI_DIM_TEXT, TFT_BLACK);
-  tft.drawString("UP/DOWN pick - RIGHT locate - LEFT rescan", 8,
+  tft.drawString("Prev/Next pick - Locate tracks it", 8,
                  contentBottom() - 14, 1);
 }
 
 static void refreshSnapshots() {
   s_wifiN = flock_wifi::snapshot(s_wifi, flock_wifi::kMaxHits);
   s_bleN = flock_ble::snapshot(s_ble, flock_ble::kMaxHits);
-  const int listMax = (s_screen == S_SETT) ? 5 : (s_wifiN + s_bleN);
+  const int listMax = (s_screen == S_SETT) ? kSettCount : (s_wifiN + s_bleN);
   if (listMax <= 0) s_cursor = 0;
   else if (s_cursor >= listMax) s_cursor = listMax - 1;
 }
 
 static void paint() {
+  if (s_labeledScreen != (int)s_screen) navLabels();
   refreshSnapshots();
   switch (s_screen) {
     case S_DASH:   drawDashboard(); break;
@@ -600,7 +622,7 @@ void appSetup() {
 
 // A tab is active (DETECT/METER) if its list can take UP/DOWN as navigation.
 static int listLen() {
-  if (s_screen == S_SETT) return 6;
+  if (s_screen == S_SETT) return kSettCount;
   return s_wifiN + s_bleN;   // dashboard merges wifi + ble rows
 }
 void appLoop() {
@@ -611,56 +633,59 @@ void appLoop() {
     return;
   }
 
-  // No tabs — per-screen controls, edge-triggered with debounce.
+  // No tabs - per-screen controls, edge-triggered with debounce. Touch bar
+  // slots: 0 LEFT, 1 DOWN-pin ("Prev"/"Export"), 2 Exit, 3 UP-pin ("Next"),
+  // 4 RIGHT ("Locate"/"Toggle"). Labels come from navLabels().
   static uint32_t s_navDb = 0;
   const uint32_t nowMs = millis();
   if (nowMs - s_navDb > 280) {
-    if (isTouchNavButtonPressedEdge(BTN_DOWN)) {
+    if (isTouchNavButtonPressedEdge(BTN_DOWN)) {            // Prev / Export
       s_navDb = nowMs;
       if (s_screen == S_SETT) {
-        s_cursor = (s_cursor + 1) % 6;
+        s_cursor = (s_cursor + kSettCount - 1) % kSettCount;
+        paint();
+      } else if (s_screen == S_DASH) {
+        if (s_cursor > 0) s_cursor--;
+        paint();
       } else if (s_screen == S_LOG) {
-        flock_log::exportDeFlock();
-        showNotification("EXPORT", "deflock.csv written to SD");
-      } else if (s_screen == S_DASH && listLen() > 0 && s_cursor < listLen() - 1) {
-        s_cursor++;
-      } else if (s_screen == S_METER) {
-        s_screen = S_DASH;
+        const bool exported = flock_log::exportDeFlock();
+        showNotification(exported ? "EXPORT" : "EXPORT FAILED",
+                         exported ? "deflock.csv written to SD"
+                         : flock_log::lastError()[0] ? flock_log::lastError()
+                                                     : "SD card not available");
+        paint();
       }
-      paint();
-    } else if (isTouchNavButtonPressedEdge(BTN_UP)) {
+    } else if (isTouchNavButtonPressedEdge(BTN_UP)) {       // Next
       s_navDb = nowMs;
       if (s_screen == S_SETT) {
-        s_settings[s_cursor] = !s_settings[s_cursor];
-        saveSettings();
-        if (s_cursor == 5) {   // iOS link toggle
-          if (s_settings[5]) flock_link::start();
-          else               flock_link::stop();
-        }
-      } else if (s_screen == S_DASH && listLen() > 0 && s_cursor > 0) {
-        s_cursor--;
-      } else if (s_screen == S_METER) {
-        s_screen = S_DASH;
+        s_cursor = (s_cursor + 1) % kSettCount;
+        paint();
+      } else if (s_screen == S_DASH) {
+        if (listLen() > 0 && s_cursor < listLen() - 1) s_cursor++;
+        paint();
       }
-      paint();
-    } else if (isTouchNavButtonPressedEdge(BTN_RIGHT)) {
+    } else if (isTouchNavButtonPressedEdge(BTN_RIGHT)) {    // Locate / Toggle
       s_navDb = nowMs;
       if (s_screen == S_DASH) {
         // locate the picked target: snapshot it, open the meter
         if (s_cursor < s_wifiN) {
           s_meterTarget = s_wifi[s_cursor];
           s_meterHas = true;
-          s_screen = S_METER;
         } else {
           s_meterHas = false;
-          s_screen = S_METER;
+        }
+        s_screen = S_METER;
+        paint();
+      } else if (s_screen == S_SETT) {
+        s_settings[s_cursor] = !s_settings[s_cursor];
+        saveSettings();
+        if (s_cursor == 5) {   // iOS link toggle
+          if (s_settings[5]) flock_link::start();
+          else               flock_link::stop();
         }
         paint();
-      } else if (s_screen == S_METER) {
-        s_screen = S_DASH;
-        paint();
       }
-    } else if (isTouchNavButtonPressedEdge(BTN_LEFT)) {
+    } else if (isTouchNavButtonPressedEdge(BTN_LEFT)) {     // Rescan / Back
       s_navDb = nowMs;
       if (s_screen == S_DASH) {
         // rescan now: restart the engine from the WiFi phase
@@ -669,7 +694,7 @@ void appLoop() {
         s_phase = P_WIFI;
         s_phaseStart = 0;
         paint();
-      } else if (s_screen == S_METER || s_screen == S_LOG) {
+      } else if (s_screen == S_METER) {
         s_screen = S_DASH;
         paint();
       }

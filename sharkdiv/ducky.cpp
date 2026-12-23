@@ -331,7 +331,7 @@ static void updateIconAnimation() {
 
 static bool mountSD() {
   if (sd_mounted) {
-    if (SD.cardType() != CARD_NONE) return true;
+    if (isSDCardAvailable()) return true;  // real I/O check, not the saved card type
     sd_mounted = false;
   }
   sd_mounted = isSDCardAvailable();
